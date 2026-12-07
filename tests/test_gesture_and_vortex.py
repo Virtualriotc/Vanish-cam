@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
 import time
 import numpy as np
 
 from vanish_cam.background import BackgroundCompositor
+from vanish_cam.call_leave import INPUT, match_call_window
 from vanish_cam.gesture import (
+    VALID_GESTURE_MODES,
     NamasteTrigger,
     Point2D,
     is_namaste_from_body_pose,
     is_namaste_pose,
+    is_open_palm_hand,
+    is_peace_pose,
 )
 from vanish_cam.vortex import (
     VALID_EFFECT_STYLES,
@@ -310,3 +315,151 @@ def test_3d_dust_devil_quality_no_dimming_and_adversarial_inputs():
     odd_bg = rng.integers(50, 150, size=(361, 641, 3), dtype=np.uint8)
     out_nan = fx_odd.render_transition(odd_bg, odd_bg, None, float("nan"), appearing=False)
     assert out_nan.shape == (361, 641, 3) and out_nan.dtype == np.uint8
+
+
+def _make_detailed_hand(
+    cx: float,
+    cy: float,
+    *,
+    scale: float = 0.28,
+    angle_rad: float = 0.0,
+    extended: tuple[str, ...] = ("index", "middle"),
+    v_spread: float = 0.14,
+    thumb_tucked: bool = True,
+    occluded_curled_tips: bool = False,
+    aspect_ratio: float = 16.0 / 9.0,
+) -> list[Point2D]:
+    """Build 21-point hand landmarks with realistic MCP/PIP/TIP geometry."""
+    ext = set(extended)
+    # Local coords where y decreases upward; palm height ~0.48, full finger tip ~1.0
+    joints: dict[int, tuple[float, float, float]] = {
+        0: (0.0, 0.0, 1.0),
+        4: ((0.03, -0.44, 1.0) if thumb_tucked else (-0.42, -0.78, 1.0)),
+        5: (-0.11, -0.46, 1.0),
+        9: (0.0, -0.48, 1.0),
+        13: (0.10, -0.46, 1.0),
+        17: (0.19, -0.42, 1.0),
+    }
+    finger_specs = {
+        "index": (5, 6, 8, -0.11, -0.46, -0.11 - v_spread, -0.96),
+        "middle": (9, 10, 12, 0.0, -0.48, v_spread * 0.8, -1.00),
+        "ring": (13, 14, 16, 0.10, -0.46, 0.14, -0.94),
+        "pinky": (17, 18, 20, 0.19, -0.42, 0.25, -0.84),
+    }
+    for name, (_mcp_i, pip_i, tip_i, mx, my, tx, ty) in finger_specs.items():
+        if name in ext:
+            joints[pip_i] = (0.5 * (mx + tx), 0.5 * (my + ty), 1.0)
+            joints[tip_i] = (tx, ty, 1.0)
+        else:
+            joints[pip_i] = (mx, my - 0.10, 1.0)
+            tip_vis = 0.0 if occluded_curled_tips else 1.0
+            joints[tip_i] = (mx - 0.01, my + 0.02, tip_vis)
+
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    pts = [Point2D(cx, cy, 1.0)] * 21
+    for idx, (lx, ly, vis) in joints.items():
+        rx = (lx * c - ly * s) * scale / aspect_ratio
+        ry = (lx * s + ly * c) * scale
+        pts[idx] = Point2D(cx + rx, cy + ry, vis)
+    return pts
+
+
+def test_peace_pose_accepts_variants_and_rejects_false_positives():
+    # Crisp upright ✌️, tilted ±22°, and occluded tucked ring/pinky tips (Apple Vision)
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78)]) is True
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, angle_rad=0.38)]) is True
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, angle_rad=-0.38)]) is True
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, occluded_curled_tips=True)]) is True
+
+    # False positives that MUST be rejected:
+    # 1-finger point, open 5-finger palm, 3-finger counts (ring OR thumb), rock-on, fist
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=("index",))]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=("index", "middle", "ring", "pinky"))]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=("index", "middle", "ring"))]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=("index", "middle"), thumb_tucked=False)]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=("index", "pinky"))]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, extended=())]) is False
+
+    # Horizontal sideways pointing, fingers glued together (no V), tiny bystander, NaN/Inf
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.70, angle_rad=1.45)]) is False
+    assert is_peace_pose([_make_detailed_hand(0.50, 0.78, v_spread=0.0)]) is False
+    assert is_peace_pose([_make_detailed_hand(0.15, 0.65, scale=0.035)]) is False
+    assert is_peace_pose([[Point2D(float("nan"), 0.5)] * 21]) is False
+    assert is_peace_pose([[Point2D(float("inf"), 0.5)] * 21]) is False
+
+
+def test_wave_tracker_triggers_on_real_wave_and_rejects_noise():
+    open_palm = lambda cx: _make_detailed_hand(cx, 0.76, extended=("index", "middle", "ring", "pinky"))
+    assert is_open_palm_hand([open_palm(0.50)]) is True
+    assert is_open_palm_hand([_make_detailed_hand(0.50, 0.76, extended=("index", "middle"))]) is False
+    assert is_open_palm_hand([_make_detailed_hand(0.50, 0.76, extended=())]) is False
+
+    # 1. Real 2-reversal horizontal open-palm wave triggers cleanly within ~0.7s
+    trig = NamasteTrigger(gesture_mode="wave", cooldown_seconds=2.0)
+    wave_xs = [0.50, 0.57, 0.63, 0.55, 0.45, 0.39, 0.48, 0.58]
+    triggered_any = False
+    for idx, x in enumerate(wave_xs):
+        upd = trig.update([open_palm(x)], now=1.0 + idx * 0.08)
+        if upd.triggered:
+            triggered_any = True
+            assert upd.source == "wave"
+            break
+    assert triggered_any is True
+
+    # 2. Static raised hand with ±0.5% jitter over 3 seconds MUST NOT trigger
+    trig_static = NamasteTrigger(gesture_mode="wave")
+    for i in range(40):
+        jitter = 0.004 if (i % 2 == 0) else -0.004
+        assert trig_static.update([open_palm(0.50 + jitter)], now=1.0 + i * 0.075).triggered is False
+
+    # 3. Single 1-stroke pass across frame MUST NOT trigger
+    trig_pass = NamasteTrigger(gesture_mode="wave")
+    for i in range(12):
+        assert trig_pass.update([open_palm(0.30 + i * 0.035)], now=1.0 + i * 0.07).triggered is False
+
+    # 4. Very slow body lean / drift over 4 seconds MUST NOT trigger
+    trig_slow = NamasteTrigger(gesture_mode="wave")
+    slow_xs = [0.50, 0.54, 0.58, 0.54, 0.48, 0.44, 0.49, 0.55]
+    for i, x in enumerate(slow_xs):
+        assert trig_slow.update([open_palm(x)], now=1.0 + i * 0.70).triggered is False
+
+    # 5. Waving a closed fist or ✌️ peace sign MUST NOT trigger wave mode
+    trig_fist = NamasteTrigger(gesture_mode="wave")
+    for idx, x in enumerate(wave_xs):
+        fist = _make_detailed_hand(x, 0.76, extended=())
+        peace = _make_detailed_hand(x, 0.76, extended=("index", "middle"))
+        assert trig_fist.update([fist], now=1.0 + idx * 0.08).triggered is False
+        assert trig_fist.update([peace], now=5.0 + idx * 0.08).triggered is False
+
+    # 6. Two-hand alternating teleport (left at 0.18, right at 0.82) MUST NOT fake a wave
+    trig_tp = NamasteTrigger(gesture_mode="wave")
+    for i in range(10):
+        x = 0.18 if (i % 2 == 0) else 0.82
+        assert trig_tp.update([open_palm(x)], now=1.0 + i * 0.08).triggered is False
+
+    # 7. Mode hot-swap cleanly resets progress & accepts all VALID_GESTURE_MODES
+    trig_swap = NamasteTrigger(gesture_mode="peace", hold_seconds=0.40)
+    peace_hand = _make_detailed_hand(0.50, 0.78)
+    trig_swap.update([peace_hand], now=1.00)
+    u_mid = trig_swap.update([peace_hand], now=1.18)
+    assert u_mid.detected and u_mid.progress > 0.35
+    for m in VALID_GESTURE_MODES:
+        assert trig_swap.set_mode(m) == m
+    assert trig_swap.update([], now=1.22).progress == 0.0
+
+
+def test_call_leave_matching_and_win32_struct_layout():
+    # Win32 SendInput 64-bit INPUT struct must be exact 40 bytes
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        assert ctypes.sizeof(INPUT) == 40
+
+    assert match_call_window("ms-teams.exe", "Weekly Sync | Microsoft Teams") == "teams"
+    assert match_call_window("Teams.exe", "Meeting") == "teams"
+    assert match_call_window("Zoom.exe", "Zoom Meeting") == "zoom"
+    assert match_call_window("zoom.exe", "Zoom Webinar - Q4") == "zoom"
+    assert match_call_window("Zoom.exe", "Zoom Workplace") is None
+    assert match_call_window("chrome.exe", "Meet - abc-defg-hij - Google Chrome") == "meet"
+    assert match_call_window("msedge.exe", "Google Meet - Design Review") == "meet"
+    assert match_call_window("chrome.exe", "Gmail - Inbox - Google Chrome") is None
+    assert match_call_window("notepad.exe", "Meet - notes.txt") is None
+    assert match_call_window("", "") is None

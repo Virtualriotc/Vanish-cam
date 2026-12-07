@@ -46,6 +46,18 @@ def _find_dylib() -> Path | None:
     return None
 
 
+def _downscale_max_edge(bgr_frame: np.ndarray, max_edge: int = 640) -> np.ndarray:
+    """Preserve aspect ratio (both 16:9 landscape and 9:16 portrait) with even dims."""
+    h, w = bgr_frame.shape[:2]
+    longest = max(h, w)
+    if longest <= max_edge:
+        return bgr_frame
+    scale = max_edge / float(longest)
+    nw = max(2, int(round(w * scale)) & ~1)
+    nh = max(2, int(round(h * scale)) & ~1)
+    return cv2.resize(bgr_frame, (nw, nh), interpolation=cv2.INTER_AREA)
+
+
 class AppleVisionSegmenter:
     """Native macOS Apple Vision person segmenter (VNGeneratePersonSegmentationRequest)."""
 
@@ -54,11 +66,12 @@ class AppleVisionSegmenter:
         self.height = int(height)
         self._lib: ctypes.CDLL | None = None
         self._handle: ctypes.c_void_p | None = None
-        self._mask_buf = np.empty((self.height, self.width), dtype=np.uint8)
+        self._mask_buf: np.ndarray | None = None
 
         dylib = _find_dylib()
         if dylib is None:
             return
+        self._mask_buf = np.empty((self.height, self.width), dtype=np.uint8)
         try:
             lib = ctypes.CDLL(str(dylib))
             lib.avseg_create.argtypes = []
@@ -96,16 +109,11 @@ class AppleVisionSegmenter:
 
     def segment_u8(self, bgr_frame: np.ndarray) -> np.ndarray | None:
         """Return a uint8 (0..255) foreground mask matching (self.height, self.width)."""
-        if not self.available:
+        if not self.available or self._mask_buf is None:
             return None
         try:
-            # Downscale large 720p frames to 640x360 before BGRA conversion (Apple Vision
-            # runs `.balanced` internally at 512x384, so 640x360 is lossless and 4x faster).
-            h, w = bgr_frame.shape[:2]
-            if w > 640:
-                small = cv2.resize(bgr_frame, (640, 360), interpolation=cv2.INTER_AREA)
-            else:
-                small = bgr_frame
+            # Downscale large frames preserving aspect ratio (supports both 16:9 and 9:16 portrait).
+            small = _downscale_max_edge(bgr_frame, 640)
             bgra = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2BGRA))
             sh, sw = bgra.shape[:2]
             rc = self._lib.avseg_segment_bgra(  # type: ignore[union-attr]
@@ -193,11 +201,7 @@ class AppleVisionHandDetector:
         if not self.available:
             return None
         try:
-            h, w = bgr_frame.shape[:2]
-            if w > 640:
-                small = cv2.resize(bgr_frame, (640, 360), interpolation=cv2.INTER_AREA)
-            else:
-                small = bgr_frame
+            small = _downscale_max_edge(bgr_frame, 640)
             bgra = np.ascontiguousarray(cv2.cvtColor(small, cv2.COLOR_BGR2BGRA))
             sh, sw = bgra.shape[:2]
             count = int(

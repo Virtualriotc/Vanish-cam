@@ -1,8 +1,6 @@
-"""Dual-engine Namaste (prayer hands) detector: MediaPipe Hands + Pose synergy.
+"""Multi-gesture vanish detector (🙏 Namaste, ✌️ Peace Sign, 👋 Wave Goodbye).
 
-Handles full hands, bottom-clipped half hands, and tightly pressed edge-on palms
-(where HandLandmarker merges 2 palms into 1 narrow silhouette), while strictly
-rejecting hands-on-cheeks, hands-covering-mouth/nose, chin-rests, and gesturing.
+Uses Apple Vision ANE (macOS) or MediaPipe Hands + Pose 21/33-point landmarks.
 All geometry is aspect-ratio corrected and guarded against NaN/Inf/degenerate inputs.
 """
 
@@ -11,6 +9,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Sequence
+
+VALID_GESTURE_MODES: tuple[str, ...] = ("namaste", "peace", "wave")
 
 
 @dataclass(frozen=True)
@@ -539,8 +539,314 @@ def is_namaste_from_body_pose(
     return True
 
 
+def _vec_cos(
+    a: Point2D, b: Point2D, c: Point2D, aspect_ratio: float = 16.0 / 9.0
+) -> float:
+    """Cosine of angle between (a->b) and (b->c) in aspect-corrected 2D space."""
+    v1x, v1y = (b.x - a.x) * aspect_ratio, b.y - a.y
+    v2x, v2y = (c.x - b.x) * aspect_ratio, c.y - b.y
+    n1 = math.hypot(v1x, v1y)
+    n2 = math.hypot(v2x, v2y)
+    if n1 < 1e-5 or n2 < 1e-5:
+        return -1.0
+    return (v1x * v2x + v1y * v2y) / (n1 * n2)
+
+
+def is_peace_pose(
+    hand_landmarks: Sequence[Sequence[Point2D]],
+    aspect_ratio: float = 16.0 / 9.0,
+    pose_landmarks: Sequence[Point2D] | None = None,
+) -> bool:
+    """Return True when any hand holds a crisp upright ✌️ Peace sign ("peace out").
+
+    Requires index + middle straight, upright, and separated in a V-shape while ring,
+    pinky, and thumb stay curled/tucked — rejecting pointing, 3-finger counts, open
+    palms, rock-on, closed fists, and tiny distant bystanders.
+    """
+    if not hand_landmarks or not math.isfinite(aspect_ratio) or aspect_ratio <= 0.1:
+        return False
+
+    face = _face_reference(pose_landmarks, aspect_ratio)
+    min_scale = 0.065
+    if face is not None:
+        _ny, _my, sh_w, _scx = face
+        min_scale = max(min_scale, 0.16 * min(sh_w, 0.58))
+
+    for hand in hand_landmarks:
+        if len(hand) < 21:
+            continue
+        wrist = hand[0]
+        thumb_tip = hand[4]
+        idx_mcp, idx_pip, idx_tip = hand[5], hand[6], hand[8]
+        mid_mcp, mid_pip, mid_tip = hand[9], hand[10], hand[12]
+        rng_mcp, rng_pip, rng_tip = hand[13], hand[14], hand[16]
+        pnk_mcp, pnk_pip, pnk_tip = hand[17], hand[18], hand[20]
+
+        core_pts = (wrist, idx_mcp, idx_pip, idx_tip, mid_mcp, mid_pip, mid_tip, rng_mcp, rng_pip, pnk_mcp, pnk_pip)
+        if not all(_is_finite_pt(p) for p in core_pts):
+            continue
+        if any(p.visibility < 0.20 for p in (wrist, idx_mcp, idx_pip, idx_tip, mid_mcp, mid_pip, mid_tip)):
+            continue
+        if any(p.visibility < 0.12 for p in (rng_mcp, rng_pip, pnk_mcp, pnk_pip)):
+            continue
+
+        scale = _dist(wrist, mid_tip, aspect_ratio)
+        if not math.isfinite(scale) or scale < min_scale:
+            continue
+
+        idx_mcp_d = _dist(wrist, idx_mcp, aspect_ratio)
+        mid_mcp_d = _dist(wrist, mid_mcp, aspect_ratio)
+        if idx_mcp_d < 0.16 * scale or mid_mcp_d < 0.18 * scale:
+            continue
+        palm_len = 0.5 * (idx_mcp_d + mid_mcp_d)
+
+        # 1. Upright orientation (allows ~+-45 deg casual tilt)
+        idx_len = _dist(idx_mcp, idx_tip, aspect_ratio)
+        mid_len = _dist(mid_mcp, mid_tip, aspect_ratio)
+        if idx_len < 0.025 or mid_len < 0.025:
+            continue
+        if (idx_mcp.y - idx_tip.y) / idx_len < 0.60 or (mid_mcp.y - mid_tip.y) / mid_len < 0.60:
+            continue
+        if (wrist.y - mid_mcp.y) / mid_mcp_d < 0.42:
+            continue
+
+        # 2. Index & middle straight, extended, similar length, and forming a clear V
+        idx_tip_d = _dist(wrist, idx_tip, aspect_ratio)
+        mid_tip_d = _dist(wrist, mid_tip, aspect_ratio)
+        idx_pip_d = _dist(wrist, idx_pip, aspect_ratio)
+        mid_pip_d = _dist(wrist, mid_pip, aspect_ratio)
+        if idx_tip_d / idx_mcp_d < 1.52 or mid_tip_d / mid_mcp_d < 1.55:
+            continue
+        if idx_tip_d < idx_pip_d * 1.16 or mid_tip_d < mid_pip_d * 1.16:
+            continue
+        if _vec_cos(idx_mcp, idx_pip, idx_tip, aspect_ratio) < 0.72:
+            continue
+        if _vec_cos(mid_mcp, mid_pip, mid_tip, aspect_ratio) < 0.72:
+            continue
+        if not (0.66 <= idx_len / mid_len <= 1.34):
+            continue
+
+        v_gap = _dist(idx_tip, mid_tip, aspect_ratio)
+        mcp_gap = _dist(idx_mcp, mid_mcp, aspect_ratio)
+        if v_gap < max(0.20 * palm_len, 1.12 * mcp_gap) or v_gap > 1.40 * palm_len:
+            continue
+
+        # 3. Ring & pinky strictly curled (handles Apple Vision occluded tucked tips safely)
+        ref_pip_y = min(idx_pip.y, mid_pip.y)
+        curled_ok = True
+        max_curled_d = 0.0
+        for mcp, pip, tip in ((rng_mcp, rng_pip, rng_tip), (pnk_mcp, pnk_pip, pnk_tip)):
+            mcp_d = max(_dist(wrist, mcp, aspect_ratio), 1e-5)
+            pip_d = _dist(wrist, pip, aspect_ratio)
+            if not _is_finite_pt(tip) or tip.visibility < 0.12:
+                # Occluded tucked fingertip behind curled knuckle
+                if pip_d > 1.45 * mcp_d or pip.y < ref_pip_y - 0.04 * palm_len:
+                    curled_ok = False
+                    break
+            else:
+                tip_d = _dist(wrist, tip, aspect_ratio)
+                max_curled_d = max(max_curled_d, tip_d)
+                if tip_d / mcp_d > 1.28 or tip_d > pip_d * 1.08 or tip.y < ref_pip_y - 0.05 * palm_len:
+                    curled_ok = False
+                    break
+        if not curled_ok:
+            continue
+        if max_curled_d > 0.0 and min(idx_tip_d, mid_tip_d) < 1.30 * max_curled_d:
+            continue
+
+        # 4. Thumb tucked (kills 3-finger count, L-shape, and open 5-finger palm)
+        if _is_finite_pt(thumb_tip) and thumb_tip.visibility >= 0.12:
+            palm_c = Point2D(
+                (wrist.x + idx_mcp.x + mid_mcp.x + pnk_mcp.x) * 0.25,
+                (wrist.y + idx_mcp.y + mid_mcp.y + pnk_mcp.y) * 0.25,
+            )
+            if thumb_tip.y < ref_pip_y - 0.02 * palm_len or _dist(thumb_tip, palm_c, aspect_ratio) > 0.98 * palm_len:
+                continue
+
+        return True
+
+    return False
+
+
+def _open_palm_candidates(
+    hand_landmarks: Sequence[Sequence[Point2D]],
+    aspect_ratio: float = 16.0 / 9.0,
+) -> list[tuple[float, float, float]]:
+    """Return list of (tip_centroid_x_ar, tip_centroid_y, scale) for upright open palms."""
+    out: list[tuple[float, float, float]] = []
+    if not hand_landmarks or not math.isfinite(aspect_ratio) or aspect_ratio <= 0.1:
+        return out
+
+    for hand in hand_landmarks:
+        if len(hand) < 21:
+            continue
+        wrist = hand[0]
+        fingers = (
+            (hand[5], hand[6], hand[8]),
+            (hand[9], hand[10], hand[12]),
+            (hand[13], hand[14], hand[16]),
+            (hand[17], hand[18], hand[20]),
+        )
+        if not _is_finite_pt(wrist) or wrist.visibility < 0.12:
+            continue
+        if any(not _is_finite_pt(p) or p.visibility < 0.12 for f in fingers for p in f):
+            continue
+
+        mid_mcp, _mid_pip, mid_tip = fingers[1]
+        scale = _dist(wrist, mid_tip, aspect_ratio)
+        if not math.isfinite(scale) or scale < 0.065:
+            continue
+        mid_mcp_d = _dist(wrist, mid_mcp, aspect_ratio)
+        if mid_mcp_d < 0.16 * scale:
+            continue
+
+        # Upright open hand (allows +-45 deg windshield-wiper wave tilt)
+        if (wrist.y - mid_tip.y) / scale < 0.50:
+            continue
+        if (wrist.y - mid_mcp.y) / mid_mcp_d < 0.40:
+            continue
+
+        # Wide palm facing camera (rejects edge-on karate chop / Namaste)
+        palm_w = _dist(hand[5], hand[17], aspect_ratio) / scale
+        if palm_w < 0.18:
+            continue
+
+        # All 4 fingers clearly extended (rejects closed fist and peace sign)
+        all_ext = True
+        for mcp, pip, tip in fingers:
+            mcp_d = max(_dist(wrist, mcp, aspect_ratio), 1e-5)
+            pip_d = _dist(wrist, pip, aspect_ratio)
+            tip_d = _dist(wrist, tip, aspect_ratio)
+            if tip_d / mcp_d < 1.40 or tip_d < pip_d * 1.10:
+                all_ext = False
+                break
+        if not all_ext:
+            continue
+
+        cx = 0.25 * sum(f[2].x for f in fingers) * aspect_ratio
+        cy = 0.25 * sum(f[2].y for f in fingers)
+        out.append((cx, cy, scale))
+
+    return out
+
+
+def is_open_palm_hand(
+    hand_landmarks: Sequence[Sequence[Point2D]],
+    aspect_ratio: float = 16.0 / 9.0,
+) -> bool:
+    """Return True if any hand is an upright open 4-finger palm facing the camera."""
+    return len(_open_palm_candidates(hand_landmarks, aspect_ratio)) > 0
+
+
+class _WaveTracker:
+    """Hysteresis peak/trough horizontal oscillation tracker for 👋 Wave Goodbye."""
+
+    def __init__(self, window_seconds: float = 1.15, grace_seconds: float = 0.38) -> None:
+        self.window_seconds = window_seconds
+        self.grace_seconds = grace_seconds
+        self.reset()
+
+    def reset(self) -> None:
+        self._last_x: float | None = None
+        self._last_y: float | None = None
+        self._last_t: float = -1e9
+        self._anchor_x: float | None = None
+        self._anchor_t: float = -1e9
+        self._extreme_x: float | None = None
+        self._extreme_t: float = -1e9
+        self._direction: int = 0  # -1 left, +1 right, 0 undecided
+        self._reversals: list[float] = []
+
+    def update(
+        self,
+        candidates: list[tuple[float, float, float]],
+        now: float,
+        aspect_ratio: float,
+    ) -> tuple[bool, bool, float]:
+        """Return (palm_visible, triggered, progress 0..1)."""
+        if self._last_t > -1e8 and (now < self._last_t or (now - self._last_t) > self.grace_seconds):
+            self.reset()
+
+        if not candidates:
+            if self._last_t > -1e8 and (now - self._last_t) <= self.grace_seconds:
+                self._reversals = [t for t in self._reversals if (now - t) <= self.window_seconds]
+                prog = 0.60 if len(self._reversals) >= 1 else (0.25 if self._direction != 0 else 0.0)
+                return False, False, prog
+            self.reset()
+            return False, False, 0.0
+
+        # Pick continuous hand closest to previous tracked position (prevents 2-hand swap fakes)
+        chosen: tuple[float, float, float] | None = None
+        if self._last_x is not None and self._last_y is not None:
+            best_d = 1e9
+            for c in candidates:
+                d = math.hypot(c[0] - self._last_x, c[1] - self._last_y)
+                if d < best_d:
+                    best_d = d
+                    chosen = c
+            if chosen is None or best_d > max(0.65, 2.8 * chosen[2]):
+                # Teleported / switched hands -> reset smoothly onto largest palm
+                self.reset()
+                chosen = max(candidates, key=lambda c: c[2])
+        else:
+            chosen = max(candidates, key=lambda c: c[2])
+
+        cx, cy, scale = chosen
+        min_swing = max(0.055, 0.30 * scale)
+        min_speed = 0.14  # aspect-units/sec (rejects slow body lean/drift)
+
+        if self._anchor_x is None:
+            self._anchor_x = cx
+            self._anchor_t = now
+            self._extreme_x = cx
+            self._extreme_t = now
+            self._last_x = cx
+            self._last_y = cy
+            self._last_t = now
+            return True, False, 0.0
+
+        self._reversals = [t for t in self._reversals if (now - t) <= self.window_seconds]
+
+        if self._direction == 0:
+            dx = cx - self._anchor_x
+            dt = max(now - self._anchor_t, 1e-3)
+            if abs(dx) >= min_swing:
+                if abs(dx) / dt >= min_speed:
+                    self._direction = 1 if dx > 0 else -1
+                    self._extreme_x = cx
+                    self._extreme_t = now
+                else:
+                    # Too slow (body drift) -> re-anchor
+                    self._anchor_x = cx
+                    self._anchor_t = now
+        else:
+            assert self._extreme_x is not None
+            if (self._direction > 0 and cx > self._extreme_x) or (self._direction < 0 and cx < self._extreme_x):
+                self._extreme_x = cx
+                self._extreme_t = now
+            else:
+                back = (self._extreme_x - cx) if self._direction > 0 else (cx - self._extreme_x)
+                dt_rev = max(now - self._extreme_t, 1e-3)
+                if back >= min_swing and (back / dt_rev) >= min_speed:
+                    self._direction = -self._direction
+                    self._extreme_x = cx
+                    self._extreme_t = now
+                    self._reversals.append(now)
+
+        self._last_x = cx
+        self._last_y = cy
+        self._last_t = now
+
+        if len(self._reversals) >= 2:
+            self.reset()
+            return True, True, 1.0
+
+        prog = 0.60 if len(self._reversals) >= 1 else (0.25 if self._direction != 0 else 0.08)
+        return True, False, prog
+
+
 class NamasteTrigger:
-    """Debounced active-dwell trigger for dual-engine Namaste detection."""
+    """Debounced multi-gesture trigger supporting 🙏 namaste, ✌️ peace, and 👋 wave."""
 
     def __init__(
         self,
@@ -548,23 +854,33 @@ class NamasteTrigger:
         grace_seconds: float = 0.34,
         cooldown_seconds: float = 2.0,
         aspect_ratio: float = 16.0 / 9.0,
+        gesture_mode: str = "namaste",
     ) -> None:
         self.hold_seconds = hold_seconds
         self.grace_seconds = grace_seconds
         self.cooldown_seconds = cooldown_seconds
         self.aspect_ratio = aspect_ratio
+        self.gesture_mode = gesture_mode if gesture_mode in VALID_GESTURE_MODES else "namaste"
         self._active_dwell: float = 0.0
         self._last_update: float = -1e9
         self._last_seen: float = -1e9
         self._cooldown_until: float = -1e9
+        self._wave = _WaveTracker(window_seconds=1.15, grace_seconds=max(grace_seconds, 0.36))
+
+    def set_mode(self, mode: str) -> str:
+        if mode in VALID_GESTURE_MODES and mode != self.gesture_mode:
+            self.gesture_mode = mode
+            self.reset()
+        return self.gesture_mode
 
     def reset(self) -> None:
         self._active_dwell = 0.0
         self._last_update = -1e9
         self._last_seen = -1e9
+        self._wave.reset()
 
     def suppress(self, now: float, seconds: float | None = None) -> None:
-        """Reset dwell and suppress triggers until now + seconds (prevents bounce triggers)."""
+        """Reset dwell/wave state and suppress triggers until now + seconds."""
         self.reset()
         if math.isfinite(now):
             dur = self.cooldown_seconds if seconds is None else max(0.0, float(seconds))
@@ -582,30 +898,44 @@ class NamasteTrigger:
         if not math.isfinite(now):
             return GestureUpdate(False, False, 0.0, hands_count, "none")
 
-        hands_ok = is_namaste_pose(
-            hand_landmarks,
-            handedness=handedness,
-            aspect_ratio=self.aspect_ratio,
-            pose_landmarks=pose_landmarks,
-        )
+        if self.gesture_mode == "wave":
+            if now < self._cooldown_until:
+                self._wave.reset()
+                return GestureUpdate(False, False, 0.0, hands_count, "none")
+            cands = _open_palm_candidates(hand_landmarks, self.aspect_ratio)
+            det, trig, prog = self._wave.update(cands, now, self.aspect_ratio)
+            if trig:
+                self._cooldown_until = now + self.cooldown_seconds
+                return GestureUpdate(True, True, 1.0, hands_count, "wave")
+            return GestureUpdate(det, False, prog, hands_count, "wave" if det else "none")
 
-        # 2-Hand Veto & Flat-Palm-on-Face Veto: when the high-precision 21-point hand model
-        # resolved both Left & Right hands and rejected them, OR saw a wide flat palm pressed
-        # over the mouth/face, do NOT let coarse 33-point PoseLandmarker override it!
-        resolved_two_hands = _has_opposite_hand_pair(hand_landmarks, handedness, self.aspect_ratio)
-        flat_on_face = _has_flat_palm_near_face(hand_landmarks, pose_landmarks, self.aspect_ratio)
-        if (resolved_two_hands and not hands_ok) or (flat_on_face and not hands_ok):
-            pose_ok = False
-        else:
-            edge_hint = _has_edge_on_namaste_hand(hand_landmarks, pose_landmarks, self.aspect_ratio)
-            pose_ok = is_namaste_from_body_pose(
-                pose_landmarks,
+        if self.gesture_mode == "peace":
+            detected = is_peace_pose(
+                hand_landmarks,
                 aspect_ratio=self.aspect_ratio,
-                edge_on_hand_hint=edge_hint,
+                pose_landmarks=pose_landmarks,
             )
-
-        detected = hands_ok or pose_ok
-        source = "both" if (hands_ok and pose_ok) else ("hands" if hands_ok else ("pose" if pose_ok else "none"))
+            source = "peace" if detected else "none"
+        else:
+            hands_ok = is_namaste_pose(
+                hand_landmarks,
+                handedness=handedness,
+                aspect_ratio=self.aspect_ratio,
+                pose_landmarks=pose_landmarks,
+            )
+            resolved_two_hands = _has_opposite_hand_pair(hand_landmarks, handedness, self.aspect_ratio)
+            flat_on_face = _has_flat_palm_near_face(hand_landmarks, pose_landmarks, self.aspect_ratio)
+            if (resolved_two_hands and not hands_ok) or (flat_on_face and not hands_ok):
+                pose_ok = False
+            else:
+                edge_hint = _has_edge_on_namaste_hand(hand_landmarks, pose_landmarks, self.aspect_ratio)
+                pose_ok = is_namaste_from_body_pose(
+                    pose_landmarks,
+                    aspect_ratio=self.aspect_ratio,
+                    edge_on_hand_hint=edge_hint,
+                )
+            detected = hands_ok or pose_ok
+            source = "both" if (hands_ok and pose_ok) else ("hands" if hands_ok else ("pose" if pose_ok else "none"))
 
         if now < self._cooldown_until:
             self._active_dwell = 0.0
@@ -618,7 +948,6 @@ class NamasteTrigger:
 
         if detected:
             if self._last_seen > -1e8 and (now - self._last_seen) <= self.grace_seconds and now >= self._last_update:
-                # Cap single-step increment so pauses/stalls can never instant-trigger in 1 frame
                 dt = min(now - self._last_update, 0.18)
                 if dt > 0.0:
                     self._active_dwell += dt
@@ -642,3 +971,6 @@ class NamasteTrigger:
 
         self._active_dwell = 0.0
         return GestureUpdate(False, False, 0.0, hands_count, "none")
+
+
+GestureTrigger = NamasteTrigger

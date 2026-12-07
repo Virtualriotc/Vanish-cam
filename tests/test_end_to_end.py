@@ -429,3 +429,148 @@ def test_landscape_segmenter_fallback_owns_memory_no_uaf(tmp_path: Path):
     assert mask.dtype == np.float32
     assert np.all(np.isfinite(mask))
     eng._cleanup()
+
+
+def test_gesture_mode_leave_call_onboarding_ipc_and_config_merge(tmp_path: Path):
+    video_path = tmp_path / "ipc_v04.mp4"
+    _write_test_video(video_path)
+
+    fake_home = tmp_path / "home_v04"
+    fake_home.mkdir()
+    support_dir, _ = _fake_dirs(fake_home)
+
+    proc = _spawn_engine(video_path, fake_home)
+    assert proc.stdin is not None
+
+    def send(cmd: dict) -> None:
+        proc.stdin.write(json.dumps(cmd) + "\n")
+        proc.stdin.flush()
+
+    try:
+        ev0 = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("state") == "LIVE")
+        assert ev0["gesture_mode"] == "namaste"
+        assert ev0["leave_call_after_vanish"] is False
+        assert ev0["onboarding_done"] is False
+
+        # Live hot-swap gesture modes & invalid value safety
+        send({"cmd": "set_gesture_mode", "mode": "peace"})
+        ev_p = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("gesture_mode") == "peace")
+        assert ev_p["gesture_mode"] == "peace"
+
+        send({"cmd": "set_gesture_mode", "mode": "wave"})
+        ev_w = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("gesture_mode") == "wave")
+        assert ev_w["gesture_mode"] == "wave"
+
+        send({"cmd": "set_gesture_mode", "mode": "invalid_gesture"})
+        send({"cmd": "set_leave_call", "enabled": True})
+        ev_lc = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("leave_call_after_vanish") is True)
+        assert ev_lc["gesture_mode"] == "wave"
+
+        send({"cmd": "set_onboarding_done", "done": True})
+        ev_ob = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("onboarding_done") is True)
+        assert ev_ob["leave_call_after_vanish"] is True
+
+        # Verify unified 6-key config.json persisted cleanly without clobbering any key
+        cfg_file = support_dir / "config.json"
+        assert cfg_file.exists()
+        _assert_private_mode(cfg_file, 0o600)
+        cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        assert cfg["gesture_mode"] == "wave"
+        assert cfg["leave_call_after_vanish"] is True
+        assert cfg["onboarding_done"] is True
+        assert "bg_mode" in cfg and "effect_style" in cfg and "virtual_bg_label" in cfg
+
+        send({"cmd": "quit"})
+        assert proc.wait(timeout=5.0) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=3.0)
+
+
+def test_offline_portrait_record_out_render(tmp_path: Path):
+    # Create a 9:16 portrait synthetic video (360x640 @ 24fps, 48 frames = 2.0s)
+    src_video = tmp_path / "portrait_clip.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(src_video), fourcc, 24.0, (360, 640))
+    assert writer.isOpened()
+    base = np.full((640, 360, 3), (45, 55, 65), dtype=np.uint8)
+    for i in range(48):
+        frame = base.copy()
+        cv2.ellipse(frame, (180, 260), (54, 72), 0, 0, 360, (130, 165, 210), -1)
+        cv2.ellipse(frame, (180, 480), (115, 145), 0, 0, 360, (40, 90, 175), -1)
+        writer.write(frame)
+    writer.release()
+
+    # Custom bright green-sky room background so vanish target is visually distinct
+    bg_img = tmp_path / "custom_room.jpg"
+    cv2.imwrite(str(bg_img), np.full((640, 360, 3), (210, 185, 120), dtype=np.uint8))
+
+    # Plant pre-existing config.json to prove --record-out never mutates user config
+    fake_home = tmp_path / "home_record"
+    fake_home.mkdir()
+    support_dir, _ = _fake_dirs(fake_home)
+    support_dir.mkdir(parents=True)
+    cfg_file = support_dir / "config.json"
+    orig_cfg = '{"gesture_mode":"namaste","onboarding_done":true}'
+    cfg_file.write_text(orig_cfg, encoding="utf-8")
+
+    out_video = tmp_path / "rendered_portrait.mp4"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "src")
+    env["VANISHCAM_MODELS_DIR"] = str(ROOT / "models")
+    env["HOME"] = str(fake_home)
+    env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+    env["XDG_CACHE_HOME"] = str(fake_home / ".cache")
+    env["APPDATA"] = str(fake_home / "AppData" / "Roaming")
+    env["LOCALAPPDATA"] = str(fake_home / "AppData" / "Local")
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-s",
+            "-u",
+            "-m",
+            "vanish_cam",
+            "--video",
+            str(src_video),
+            "--record-out",
+            str(out_video),
+            "--no-vcam",
+            "--gesture",
+            "peace",
+            "--effect",
+            "poof",
+            "--bg-mode",
+            "real",
+            "--bg-image",
+            str(bg_img),
+            "--vanish-at",
+            "0.25",
+            "--no-reappear",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=30.0,
+    )
+    assert res.returncode == 0, f"Offline render failed: {res.stderr}"
+    assert out_video.exists() and out_video.stat().st_size > 1000
+
+    # Verify rendered MP4 preserves exact 9:16 portrait dimensions and vanishes cleanly
+    cap = cv2.VideoCapture(str(out_video))
+    assert cap.isOpened()
+    frames = []
+    while True:
+        ok, f = cap.read()
+        if not ok or f is None:
+            break
+        frames.append(f)
+    cap.release()
+    assert len(frames) == 48
+    assert frames[0].shape == (640, 360, 3)
+    # Frame 0 (live dark room) vs last frame (bright vanished room) must differ strongly!
+    assert float(np.mean(np.abs(frames[-1].astype(np.float32) - frames[0].astype(np.float32)))) > 40.0
+    # Offline render must NEVER overwrite user's config.json!
+    assert cfg_file.read_text(encoding="utf-8") == orig_cfg

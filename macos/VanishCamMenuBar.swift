@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import Carbon
 import Foundation
@@ -95,6 +96,9 @@ struct EngineStatus: Decodable {
     let vcam_device: String?
     let vcam_error: String?
     let gesture_enabled: Bool?
+    let gesture_mode: String?
+    let onboarding_done: Bool?
+    let leave_call_after_vanish: Bool?
     let reappear_gesture: Bool?
     let preview_enabled: Bool?
     let camera_index: Int?
@@ -128,6 +132,11 @@ final class PanelViewModel: ObservableObject {
     @Published var vcamDevice: String?
     @Published var vcamError: String?
     @Published var gestureEnabled = true
+    @Published var gestureMode: String = "namaste" // "namaste" | "peace" | "wave"
+    @Published var leaveCallAfterVanish = false
+    @Published var accessibilityTrusted = false
+    @Published var showOnboarding = false
+    @Published var onboardingStep: Int = 0
     @Published var reappearGestureEnabled = true
     @Published var countdown: Double = 0
     @Published var namasteProgress: Double = 0
@@ -149,6 +158,11 @@ final class PanelViewModel: ObservableObject {
     var onChooseVirtualImage: (() -> Void)?
     var onSelectVirtualPreset: ((String) -> Void)?
     var onToggleGesture: ((Bool) -> Void)?
+    var onSelectGestureMode: ((String) -> Void)?
+    var onToggleLeaveCall: ((Bool) -> Void)?
+    var onOpenAccessibilitySettings: (() -> Void)?
+    var onCompleteOnboarding: (() -> Void)?
+    var onReplayOnboarding: (() -> Void)?
     var onToggleReappearGesture: ((Bool) -> Void)?
     var onSelectCamera: ((Int) -> Void)?
     var onOpenCameraExtensions: (() -> Void)?
@@ -220,6 +234,32 @@ struct VanishCamPanelView: View {
         case "vortex": return "tornado"
         default: return "cloud.fill"
         }
+    }
+
+    private var gestureBadgeTitle: String {
+        switch vm.gestureMode {
+        case "peace": return "✌️ Peace"
+        case "wave": return "👋 Wave"
+        default: return "🙏 Namaste"
+        }
+    }
+
+    private var gestureHoldPrompt: String {
+        let returning = vm.engineState == "VANISHED"
+        switch vm.gestureMode {
+        case "peace":
+            return returning ? "Hold ✌️ Peace to return…" : "Hold ✌️ Peace to vanish…"
+        case "wave":
+            return returning ? "Keep waving 👋 to return…" : "Keep waving 👋 to vanish…"
+        default:
+            return returning ? "Hold 🙏 Namaste to return…" : "Hold 🙏 Namaste to vanish…"
+        }
+    }
+
+    private func cycleGestureMode() {
+        let order = ["namaste", "peace", "wave"]
+        let idx = order.firstIndex(of: vm.gestureMode) ?? 0
+        vm.onSelectGestureMode?(order[(idx + 1) % order.count])
     }
 
     private var vanishTargetTitle: String {
@@ -340,9 +380,26 @@ struct VanishCamPanelView: View {
                         Spacer()
 
                         Button {
+                            cycleGestureMode()
+                        } label: {
+                            Text(vm.gestureEnabled ? gestureBadgeTitle : "Gesture Off")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(vm.gestureEnabled ? .white : .white.opacity(0.55))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5.5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to cycle vanish gesture: 🙏 Namaste, ✌️ Peace Sign, 👋 Wave")
+
+                        Button {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 showSettings.toggle()
-                                if showSettings { showTargetOverlay = false }
+                                if showSettings {
+                                    showTargetOverlay = false
+                                    vm.showOnboarding = false
+                                }
                             }
                         } label: {
                             Image(systemName: showSettings ? "xmark" : "gearshape.fill")
@@ -362,7 +419,7 @@ struct VanishCamPanelView: View {
 
                     Spacer()
 
-                    // Animated Namaste Hold Lock Ring
+                    // Animated Gesture Hold Lock Ring
                     if vm.isRunning && vm.namasteProgress > 0.04 && (vm.engineState == "LIVE" || vm.engineState == "VANISHED") {
                         HStack(spacing: 10) {
                             ZStack {
@@ -378,7 +435,7 @@ struct VanishCamPanelView: View {
                                     .rotationEffect(.degrees(-90))
                                     .frame(width: 22, height: 22)
                             }
-                            Text(vm.engineState == "VANISHED" ? "Hold Namaste to return…" : "Hold Namaste to vanish…")
+                            Text(gestureHoldPrompt)
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(.white)
                             Text("\(Int(round(vm.namasteProgress * 100)))%")
@@ -390,7 +447,7 @@ struct VanishCamPanelView: View {
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial, in: Capsule())
                         .overlay(Capsule().strokeBorder(Color(red: 1.0, green: 0.82, blue: 0.30).opacity(0.45), lineWidth: 1))
-                        .padding(.bottom, 14)
+                        .padding(.bottom, vm.showOnboarding && vm.onboardingStep == 2 ? 78 : 14)
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
                     }
                 }
@@ -450,7 +507,7 @@ struct VanishCamPanelView: View {
                             inlineSettingsDrawer
                         }
                         .padding(16)
-                        .frame(width: 560)
+                        .frame(width: 596)
                         .background(Color(red: 0.11, green: 0.115, blue: 0.135), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
                     }
@@ -458,7 +515,7 @@ struct VanishCamPanelView: View {
                 }
 
                 // Contextual banner pinned inside top-bottom of the 16:9 stage (never resizes NSWindow!)
-                if let banner = activeBanner, !showSettings, !showTargetOverlay {
+                if let banner = activeBanner, !showSettings, !showTargetOverlay, !vm.showOnboarding {
                     VStack {
                         Spacer()
                         HStack(spacing: 10) {
@@ -545,6 +602,12 @@ struct VanishCamPanelView: View {
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
                     }
                     .transition(.opacity)
+                }
+
+                // First-Run 3-Step Guided Onboarding (fixed inside 672x378 stage -> zero macOS 26 Tahoe layout crash!)
+                if vm.showOnboarding && !showSettings && !showTargetOverlay {
+                    onboardingOverlay
+                        .transition(.opacity)
                 }
             }
             .frame(width: 672, height: 378)
@@ -822,13 +885,27 @@ struct VanishCamPanelView: View {
 
     private var inlineSettingsDrawer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 18) {
-                HStack(spacing: 8) {
-                    Text("🙏 Namaste trigger")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white)
+            HStack(spacing: 10) {
+                Text("Vanish Gesture")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                HStack(spacing: 2) {
+                    gesturePill("🙏 Namaste", id: "namaste")
+                    gesturePill("✌️ Peace", id: "peace")
+                    gesturePill("👋 Wave", id: "wave")
+                }
+                .padding(2)
+                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Spacer()
+                HStack(spacing: 6) {
+                    Text("Enabled")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
                     AppleSwitch(isOn: vm.gestureEnabled) { vm.onToggleGesture?($0) }
                 }
+            }
+
+            HStack(spacing: 18) {
                 HStack(spacing: 8) {
                     Text("Re-appear gesture")
                         .font(.system(size: 12, weight: .medium))
@@ -837,44 +914,75 @@ struct VanishCamPanelView: View {
                         vm.onToggleReappearGesture?($0)
                     }
                 }
-                Spacer()
-                if vm.cameras.count > 1 {
-                    HStack(spacing: 6) {
-                        Text("Camera:")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                        ForEach(vm.cameras) { cam in
-                            let sel = cam.index == vm.selectedCameraIndex
-                            Button {
-                                vm.onSelectCamera?(cam.index)
-                            } label: {
-                                Text(cam.name)
-                                    .font(.system(size: 11, weight: sel ? .semibold : .regular))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(sel ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
-                                    .foregroundStyle(.white)
-                            }
+                HStack(spacing: 8) {
+                    Text("Leave call after vanish")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white)
+                    AppleSwitch(isOn: vm.leaveCallAfterVanish) { vm.onToggleLeaveCall?($0) }
+                    if vm.leaveCallAfterVanish && !vm.accessibilityTrusted {
+                        Button("Grant Access") { vm.onOpenAccessibilitySettings?() }
                             .buttonStyle(.plain)
-                        }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                            .fixedSize()
                     }
+                }
+                Spacer()
+            }
+
+            if vm.cameras.count > 1 {
+                HStack(spacing: 6) {
+                    Text("Camera:")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                    ForEach(vm.cameras) { cam in
+                        let sel = cam.index == vm.selectedCameraIndex
+                        Button {
+                            vm.onSelectCamera?(cam.index)
+                        } label: {
+                            Text(cam.name)
+                                .font(.system(size: 11, weight: sel ? .semibold : .regular))
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(sel ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
                 }
             }
 
             Divider().overlay(Color.white.opacity(0.08))
 
             HStack(spacing: 12) {
-                Text("Shortcuts:  ⌃⌥V Panel  ·  ⌃⌥O On/Off  ·  ⌃⌥B Room  ·  ⌃⌥D Vanish")
-                    .font(.system(size: 11))
+                Text("⌃⌥V Panel · ⌃⌥O Power · ⌃⌥B Room · ⌃⌥D Vanish")
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 6)
+                Button("Setup Guide") {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showSettings = false
+                        vm.onReplayOnboarding?()
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                .fixedSize()
                 Button("Camera Settings") { vm.onOpenCameraExtensions?() }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                    .fixedSize()
                 Button("Logs") { vm.onOpenLogs?() }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                    .fixedSize()
             }
         }
         .padding(.horizontal, 12)
@@ -884,6 +992,233 @@ struct VanishCamPanelView: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
         )
+    }
+
+    private func gesturePill(_ title: String, id: String) -> some View {
+        let selected = vm.gestureMode == id
+        return Button {
+            vm.onSelectGestureMode?(id)
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? .white : .white.opacity(0.65))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    selected ? Color(red: 0.22, green: 0.54, blue: 0.98).opacity(0.85) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var onboardingOverlay: some View {
+        if vm.onboardingStep == 2 {
+            // Step 3: Bottom-pinned compact bar so live 16:9 video stays unobstructed!
+            VStack {
+                Spacer()
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Step 3 of 3 · Try It Live")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(Color(red: 0.45, green: 0.76, blue: 1.0))
+                        Text(vm.isRunning
+                             ? (vm.gestureMode == "peace"
+                                ? "Flash ✌️ Peace sign in front of camera — or click Test Vanish."
+                                : (vm.gestureMode == "wave"
+                                   ? "Wave 👋 side-to-side at camera — or click Test Vanish."
+                                   : "Hold 🙏 Namaste in front of camera — or click Test Vanish."))
+                             : "Turn On your camera to test your vanish live.")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    if !vm.isRunning {
+                        Button("Turn On") { vm.onTogglePower?() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    } else {
+                        Button(vm.engineState == "VANISHED" ? "Re-appear" : "Test Vanish") {
+                            vm.onToggleVanish?()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!canToggleVanish)
+                    }
+                    Button("Done") { vm.onCompleteOnboarding?() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.22, green: 0.56, blue: 0.98))
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color(red: 0.10, green: 0.11, blue: 0.135).opacity(0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 1))
+                .padding(12)
+            }
+        } else {
+            ZStack {
+                Color.black.opacity(0.74)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        HStack(spacing: 6) {
+                            Text("Welcome to VanishCam")
+                                .font(.system(size: 14.5, weight: .bold))
+                                .foregroundStyle(.white)
+                            Text("Step \(vm.onboardingStep + 1) of 3")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.50, green: 0.78, blue: 1.0))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.18), in: Capsule())
+                        }
+                        Spacer()
+                        Button("Skip") { vm.onCompleteOnboarding?() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.60))
+                    }
+
+                    if vm.onboardingStep == 0 {
+                        // Step 1: Camera & Virtual Camera check
+                        VStack(spacing: 10) {
+                            HStack(spacing: 10) {
+                                Image(systemName: vm.isRunning ? "checkmark.circle.fill" : "video.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(vm.isRunning ? Color(red: 0.24, green: 0.85, blue: 0.50) : Color(red: 0.35, green: 0.68, blue: 1.0))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("1. Camera Access")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(vm.isRunning ? "Camera is live and running 100% locally." : "Turn on your webcam locally (zero cloud or mic access).")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                if !vm.isRunning {
+                                    Button("Turn On") { vm.onTogglePower?() }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                }
+                            }
+                            .padding(11)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                            HStack(spacing: 10) {
+                                Image(systemName: vm.vcamReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(vm.vcamReady ? Color(red: 0.24, green: 0.85, blue: 0.50) : .orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("2. Virtual Camera (for Teams / Zoom / Meet)")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(vm.vcamReady
+                                         ? "Connected to \(vm.vcamDevice ?? "OBS Virtual Camera"). Select it in Teams/Zoom."
+                                         : "Enable OBS Virtual Camera once in Camera Extensions, then reopen Teams.")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                if !vm.vcamReady {
+                                    Button("Open Settings") { vm.onOpenCameraExtensions?() }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                }
+                            }
+                            .padding(11)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button("Next: Pick Style →") { vm.onboardingStep = 1 }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color(red: 0.22, green: 0.56, blue: 0.98))
+                                .controlSize(.regular)
+                        }
+                    } else {
+                        // Step 2: Pick Background, Gesture & Effect
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("Vanish Gesture")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                HStack(spacing: 3) {
+                                    gesturePill("🙏 Namaste", id: "namaste")
+                                    gesturePill("✌️ Peace Sign", id: "peace")
+                                    gesturePill("👋 Wave", id: "wave")
+                                }
+                                .padding(3)
+                                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+
+                            HStack {
+                                Text("Background")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                HStack(spacing: 5) {
+                                    presetChip("Mountains", preset: "mountains")
+                                    presetChip("Office", preset: "office")
+                                    presetChip("Studio", preset: "studio")
+                                    Button {
+                                        vm.onChooseVirtualImage?()
+                                    } label: {
+                                        Text("Custom…")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.white.opacity(0.90))
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                                            )
+                                            .fixedSize()
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            HStack {
+                                Text("Vanish Effect")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                HStack(spacing: 2) {
+                                    effectInlinePill("Smoke Poof", icon: "cloud.fill", id: "poof")
+                                    effectInlinePill("Soft Mist", icon: "aqi.medium", id: "mist")
+                                    effectInlinePill("Dust Devil", icon: "tornado", id: "vortex")
+                                }
+                                .padding(3)
+                                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        HStack {
+                            Button("← Back") { vm.onboardingStep = 0 }
+                                .buttonStyle(.bordered)
+                            Spacer()
+                            Button("Next: Try It Live →") {
+                                vm.onboardingStep = 2
+                                if !vm.isRunning { vm.onTogglePower?() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(red: 0.22, green: 0.56, blue: 0.98))
+                        }
+                    }
+                }
+                .padding(18)
+                .frame(width: 556)
+                .background(Color(red: 0.105, green: 0.11, blue: 0.135), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
+            }
+        }
     }
 
     private func modePill(_ title: String, id: String) -> some View {
@@ -1211,6 +1546,153 @@ final class ControlPanelController: NSWindowController, NSWindowDelegate {
     }
 }
 
+// MARK: - Opt-In Native Call Leaver (macOS Accessibility AXUIElement + CGEvent, zero AppleScript)
+
+enum CallLeaver {
+    private static let teamsBundles: Set<String> = ["com.microsoft.teams2", "com.microsoft.teams"]
+    private static let zoomBundle = "us.zoom.xos"
+    private static let browserBundles: Set<String> = [
+        "com.google.Chrome",
+        "company.thebrowser.Browser", // Arc
+        "com.apple.Safari",
+        "com.brave.Browser",
+        "com.microsoft.edgemac",
+    ]
+
+    static func isTrusted(prompt: Bool = false) -> Bool {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+
+    private static func windowTitles(for pid: pid_t) -> [String] {
+        let appEl = AXUIElementCreateApplication(pid)
+        var winsObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsObj) == .success,
+              let wins = winsObj as? [AXUIElement] else {
+            return []
+        }
+        return wins.compactMap { win in
+            var tObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &tObj) == .success,
+               let title = tObj as? String {
+                return title
+            }
+            return nil
+        }
+    }
+
+    private static func postKey(keyCode: CGKeyCode, flags: CGEventFlags) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true)
+        down?.flags = flags
+        let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
+        up?.flags = flags
+        down?.post(tap: .cghidEventTap)
+        usleep(25_000)
+        up?.post(tap: .cghidEventTap)
+    }
+
+    private static func pressZoomLeaveMeetingButton(pid: pid_t) -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        var winsObj: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winsObj) == .success,
+              let wins = winsObj as? [AXUIElement] else {
+            return false
+        }
+        var queue = wins
+        var visited = 0
+        while !queue.isEmpty && visited < 120 {
+            let el = queue.removeFirst()
+            visited += 1
+            var roleObj: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleObj)
+            if (roleObj as? String) == (kAXButtonRole as String) {
+                var titleObj: CFTypeRef?
+                _ = AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &titleObj)
+                let t = (titleObj as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                // Strictly press "Leave Meeting" / "Leave Webinar" — NEVER "End Meeting for All"!
+                if t.caseInsensitiveCompare("Leave Meeting") == .orderedSame
+                    || t.caseInsensitiveCompare("Leave Webinar") == .orderedSame {
+                    return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+                }
+            }
+            var kidsObj: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kidsObj) == .success,
+               let kids = kidsObj as? [AXUIElement] {
+                queue.append(contentsOf: kids)
+            }
+        }
+        return false
+    }
+
+    /// Safely leaves an active Teams, Zoom, or Google Meet call after verifying frontmost focus.
+    static func leaveActiveCall(completion: @escaping (String?) -> Void) {
+        guard isTrusted(prompt: false) else {
+            completion("Enable Accessibility for VanishCam in Settings to auto-leave calls.")
+            return
+        }
+
+        let running = NSWorkspace.shared.runningApplications
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        enum TargetKind { case teams, zoom, meet }
+        var candidates: [(prio: Int, app: NSRunningApplication, kind: TargetKind)] = []
+
+        for app in running {
+            guard let bid = app.bundleIdentifier else { continue }
+            let isFront = (app.processIdentifier == frontPID)
+            if teamsBundles.contains(bid) {
+                let titles = windowTitles(for: app.processIdentifier)
+                if !titles.isEmpty {
+                    candidates.append((isFront ? 0 : 1, app, .teams))
+                }
+            } else if bid == zoomBundle {
+                let titles = windowTitles(for: app.processIdentifier)
+                if titles.contains(where: { $0.localizedCaseInsensitiveContains("Zoom Meeting") || $0.localizedCaseInsensitiveContains("Zoom Webinar") }) {
+                    candidates.append((isFront ? 0 : 2, app, .zoom))
+                }
+            } else if browserBundles.contains(bid) {
+                let titles = windowTitles(for: app.processIdentifier)
+                if titles.contains(where: {
+                    $0.hasPrefix("Meet -") || $0.hasPrefix("Meet –") || $0.localizedCaseInsensitiveContains("Google Meet")
+                }) {
+                    candidates.append((isFront ? 0 : 3, app, .meet))
+                }
+            }
+        }
+
+        guard let target = candidates.sorted(by: { $0.prio < $1.prio }).first else {
+            completion("No active Teams, Zoom, or Meet call found.")
+            return
+        }
+
+        target.app.activate(options: [.activateAllWindows])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.app.processIdentifier else {
+                completion("Could not focus call window safely.")
+                return
+            }
+            switch target.kind {
+            case .teams:
+                postKey(keyCode: CGKeyCode(kVK_ANSI_H), flags: [.maskCommand, .maskShift])
+                BoundedLogger.shared.log("INFO", "Auto-leave: sent Cmd+Shift+H to Microsoft Teams.")
+                completion("Left Microsoft Teams call.")
+            case .zoom:
+                postKey(keyCode: CGKeyCode(kVK_ANSI_W), flags: [.maskCommand])
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) {
+                    let pressed = pressZoomLeaveMeetingButton(pid: target.app.processIdentifier)
+                    BoundedLogger.shared.log("INFO", "Auto-leave: Zoom Leave Meeting pressed=\(pressed).")
+                    completion(pressed ? "Left Zoom meeting." : "Opened Zoom Leave dialog.")
+                }
+            case .meet:
+                postKey(keyCode: CGKeyCode(kVK_ANSI_W), flags: [.maskCommand])
+                BoundedLogger.shared.log("INFO", "Auto-leave: closed verified Google Meet tab.")
+                completion("Left Google Meet call.")
+            }
+        }
+    }
+}
+
 // MARK: - Menu Bar Controller
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -1245,6 +1727,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var vcamDevice: String?
     private var vcamError: String?
     private var gestureEnabled = true
+    private var gestureMode = "namaste"
+    private var onboardingDone = false
+    private var leaveCallAfterVanish = false
     private var reappearGestureEnabled = true
     private var selectedCameraIndex = 0
     private var selectedCameraUniqueID: String?
@@ -1361,8 +1846,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let m = obj["bg_mode"] as? String { bgMode = m }
             if let e = obj["effect_style"] as? String { effectStyle = e }
+            if let g = obj["gesture_mode"] as? String, ["namaste", "peace", "wave"].contains(g) { gestureMode = g }
+            if let ob = obj["onboarding_done"] as? Bool { onboardingDone = ob }
+            if let lc = obj["leave_call_after_vanish"] as? Bool { leaveCallAfterVanish = lc }
             if let l = obj["virtual_bg_label"] as? String { virtualBgLabel = l }
         }
+        panelVM.showOnboarding = !onboardingDone
+        panelVM.onboardingStep = 0
         hasRoomBackground = FileManager.default.fileExists(atPath: appSupportDir.appendingPathComponent("background.jpg").path)
         hasBackground = (bgMode == "virtual") || hasRoomBackground
         reloadTargetThumbnail()
@@ -1406,6 +1896,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self else { return }
             self.gestureEnabled = enabled
             self.sendCommand(["cmd": "set_gesture", "enabled": enabled])
+            self.refreshUI()
+        }
+        panelVM.onSelectGestureMode = { [weak self] mode in self?.setGestureMode(mode) }
+        panelVM.onToggleLeaveCall = { [weak self] enabled in self?.setLeaveCallAfterVanish(enabled) }
+        panelVM.onOpenAccessibilitySettings = { [weak self] in self?.openAccessibilitySettings() }
+        panelVM.onCompleteOnboarding = { [weak self] in self?.completeOnboarding() }
+        panelVM.onReplayOnboarding = { [weak self] in
+            guard let self = self else { return }
+            self.panelVM.onboardingStep = 0
+            self.panelVM.showOnboarding = true
             self.refreshUI()
         }
         panelVM.onToggleReappearGesture = { [weak self] enabled in
@@ -1652,10 +2152,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         fxRoot.submenu = fxMenu
         menu.addItem(fxRoot)
 
-        let gestItem = NSMenuItem(title: "Namaste Gesture", action: #selector(menuToggleGesture), keyEquivalent: "")
-        gestItem.target = self
-        gestItem.state = gestureEnabled ? .on : .off
-        menu.addItem(gestItem)
+        // Gesture submenu
+        let gestRoot = NSMenuItem(title: "Vanish Gesture", action: nil, keyEquivalent: "")
+        let gestMenu = NSMenu()
+        for (title, id) in [("🙏 Namaste", "namaste"), ("✌️ Peace Sign", "peace"), ("👋 Wave Goodbye", "wave")] {
+            let item = NSMenuItem(title: title, action: #selector(menuSelectGestureMode(_:)), keyEquivalent: "")
+            item.representedObject = id
+            item.target = self
+            item.state = (gestureEnabled && gestureMode == id) ? .on : .off
+            gestMenu.addItem(item)
+        }
+        gestMenu.addItem(NSMenuItem.separator())
+        let gestToggle = NSMenuItem(title: "Enable Gesture Trigger", action: #selector(menuToggleGesture), keyEquivalent: "")
+        gestToggle.target = self
+        gestToggle.state = gestureEnabled ? .on : .off
+        gestMenu.addItem(gestToggle)
+        gestRoot.submenu = gestMenu
+        menu.addItem(gestRoot)
+
+        let leaveItem = NSMenuItem(title: "Leave Call After Vanish", action: #selector(menuToggleLeaveCall), keyEquivalent: "")
+        leaveItem.target = self
+        leaveItem.state = leaveCallAfterVanish ? .on : .off
+        menu.addItem(leaveItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1684,6 +2202,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let id = sender.representedObject as? String {
             setEffectStyle(id)
         }
+    }
+
+    @objc private func menuSelectGestureMode(_ sender: NSMenuItem) {
+        if let mode = sender.representedObject as? String {
+            gestureEnabled = true
+            setGestureMode(mode)
+        }
+    }
+
+    @objc private func menuToggleLeaveCall() {
+        setLeaveCallAfterVanish(!leaveCallAfterVanish)
     }
 
     @objc private func menuToggleGesture() {
@@ -1756,6 +2285,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.vcamDevice = vcamDevice
         panelVM.vcamError = vcamError
         panelVM.gestureEnabled = gestureEnabled
+        panelVM.gestureMode = gestureMode
+        panelVM.leaveCallAfterVanish = leaveCallAfterVanish
+        panelVM.accessibilityTrusted = CallLeaver.isTrusted(prompt: false)
         panelVM.reappearGestureEnabled = reappearGestureEnabled
         panelVM.countdown = currentCountdown
         panelVM.namasteProgress = currentNamasteProgress
@@ -1784,6 +2316,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             persistIdleConfig()
         }
         refreshUI()
+    }
+
+    private func setGestureMode(_ mode: String) {
+        guard ["namaste", "peace", "wave"].contains(mode) else { return }
+        gestureMode = mode
+        if isRunning {
+            sendCommand(["cmd": "set_gesture_mode", "mode": mode])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func setLeaveCallAfterVanish(_ enabled: Bool) {
+        leaveCallAfterVanish = enabled
+        if enabled && !CallLeaver.isTrusted(prompt: true) {
+            showNotice("Grant Accessibility to VanishCam in System Settings so it can leave Teams/Zoom/Meet.", autoClearSeconds: 6.0)
+        }
+        if isRunning {
+            sendCommand(["cmd": "set_leave_call", "enabled": enabled])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func completeOnboarding() {
+        onboardingDone = true
+        panelVM.showOnboarding = false
+        if isRunning {
+            sendCommand(["cmd": "set_onboarding_done", "done": true])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func setBgMode(_ mode: String) {
@@ -1900,11 +2473,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func persistIdleConfig() {
         try? FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let cfgURL = appSupportDir.appendingPathComponent("config.json")
-        if let data = try? JSONSerialization.data(withJSONObject: [
-            "bg_mode": bgMode,
-            "effect_style": effectStyle,
-            "virtual_bg_label": virtualBgLabel,
-        ]) {
+        var merged: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: cfgURL),
+           let obj = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            merged = obj
+        }
+        merged["bg_mode"] = bgMode
+        merged["effect_style"] = effectStyle
+        merged["virtual_bg_label"] = virtualBgLabel
+        merged["gesture_mode"] = gestureMode
+        merged["onboarding_done"] = onboardingDone
+        merged["leave_call_after_vanish"] = leaveCallAfterVanish
+        if let data = try? JSONSerialization.data(withJSONObject: merged) {
             try? data.write(to: cfgURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
         }
@@ -2215,6 +2795,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sendCommand(["cmd": "set_bg_mode", "mode": bgMode])
         sendCommand(["cmd": "set_effect_style", "style": effectStyle])
         sendCommand(["cmd": "set_gesture", "enabled": gestureEnabled])
+        sendCommand(["cmd": "set_gesture_mode", "mode": gestureMode])
+        sendCommand(["cmd": "set_leave_call", "enabled": leaveCallAfterVanish])
+        sendCommand(["cmd": "set_onboarding_done", "done": onboardingDone])
         sendCommand(["cmd": "set_reappear_gesture", "enabled": reappearGestureEnabled])
         if pendingCaptureAfterStart {
             pendingCaptureAfterStart = false
@@ -2410,9 +2993,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleEvent(_ evt: EngineStatus) {
         switch evt.type {
         case "status":
+            let prevState = engineState
             if let s = evt.state { engineState = s }
             if let m = evt.bg_mode { bgMode = m }
             if let es = evt.effect_style { effectStyle = es }
+            if let gm = evt.gesture_mode { gestureMode = gm }
+            if let ob = evt.onboarding_done { onboardingDone = ob }
+            if let lc = evt.leave_call_after_vanish { leaveCallAfterVanish = lc }
             if let lbl = evt.virtual_bg_label { virtualBgLabel = lbl }
             if let b = evt.has_bg { hasBackground = b }
             if let rb = evt.has_room_bg { hasRoomBackground = rb }
@@ -2433,6 +3020,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let rev = evt.bg_revision, rev != lastBgRevision {
                 lastBgRevision = rev
                 reloadTargetThumbnail()
+            }
+            // Opt-in Auto-Leave Call: fires ONLY on VANISHING -> VANISHED edge, never during onboarding!
+            if prevState == "VANISHING" && engineState == "VANISHED" && leaveCallAfterVanish && !panelVM.showOnboarding {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self = self, self.engineState == "VANISHED", self.leaveCallAfterVanish, !self.panelVM.showOnboarding else { return }
+                    CallLeaver.leaveActiveCall { msg in
+                        if let msg = msg {
+                            DispatchQueue.main.async {
+                                self.showNotice(msg, autoClearSeconds: 4.5)
+                                self.refreshUI()
+                            }
+                        }
+                    }
+                }
             }
             refreshUI()
         case "notice":

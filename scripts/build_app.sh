@@ -30,6 +30,7 @@ SWIFT_FLAGS=(
   -framework AppKit
   -framework SwiftUI
   -framework AVFoundation
+  -framework ApplicationServices
   -framework Carbon
   -o "$MACOS_DIR/VanishCam"
   "$ROOT_DIR/macos/VanishCamMenuBar.swift"

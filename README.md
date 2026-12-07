@@ -1,6 +1,6 @@
 # VanishCam
 
-**Disappear from any video call with a Namaste (🙏) gesture — in a smooth 3D cloud of smoke, while staying in the call with your mic untouched.**
+**Disappear from any video call with a Peace Sign (✌️), Namaste (🙏), or Wave Goodbye (👋) — in a smooth 3D cloud of smoke, optionally leaving the call automatically.**
 
 Works locally with **Microsoft Teams**, **Zoom**, **Google Meet**, and **Discord** on **macOS (Apple Silicon, macOS 14+)**, **Windows (x64)**, and **Linux (x64 / arm64)** — 100% offline, 0% GPU, zero cloud calls, zero microphone access.
 
@@ -8,11 +8,20 @@ Works locally with **Microsoft Teams**, **Zoom**, **Google Meet**, and **Discord
 
 ## Highlights
 
-- **Native macOS App + Clean Menu Bar Dropdown:**
-  - Opens directly into a sleek `704×556` live 16:9 preview & control window (shows in Dock and `Cmd+Tab`), plus a lightweight native macOS menu bar dropdown.
+- **3 Selectable Vanish Gestures (Hot-Swappable Live):**
+  - **🙏 Namaste** — Dual-engine pressed-palm detection (native **Apple Vision ANE** hand pose on macOS + `PoseLandmarker` face-zone guards) that rejects hands on cheeks, mouth covers, chin-rests, and talking.
+  - **✌️ Peace Sign** — Classic "peace-out disappear" meme trigger; handles tilted hands and occluded tucked knuckles while rejecting pointing, 3-finger counts, rock-on, and open palms.
+  - **👋 Wave Goodbye** — Hysteresis oscillation tracker requiring 2 crisp horizontal open-palm swings (ignores static raised hands, talking, slow leans, and fist shakes).
+  - Do the same gesture again to smoothly re-appear.
+- **Native macOS App + First-Run Setup Guide:**
+  - Opens directly into a `704×556` live 16:9 preview & control window (shows in Dock and `Cmd+Tab`), plus a clean native macOS menu bar dropdown.
+  - Built-in **3-step Guided Setup** on first launch (camera & virtual camera check → pick gesture, background, and smoke effect → live test strip; replay anytime from Settings).
   - Instant **On / Off** toggle (`0.0% CPU` when off — Python CV worker doesn't run until turned on).
   - 1-click built-in backgrounds (**Mountains**, **Office**, **Studio**) or **Choose…** for any custom HEIC/PNG/JPG/WebP image (defaults directly to Teams' Backgrounds folder on macOS).
-  - 1-click animation switcher (**Smoke Poof**, **Soft Mist**, **Dust Devil**) and **Namaste Gesture** toggle.
+- **Optional "Leave Call After Vanish" (Opt-In, OFF by Default):**
+  - When enabled, cleanly leaves your active **Microsoft Teams**, **Zoom**, or **Google Meet** call right after the smoke animation completes.
+  - **macOS:** Uses native Accessibility (`AXUIElement` + `CGEvent`), verifies the target app is frontmost, and clicks Zoom's explicit **Leave Meeting** button (never sends a blind Enter that could end a meeting for everyone).
+  - **Windows:** Pure `ctypes` Win32 foreground-verified shortcuts (Teams `Ctrl+Shift+H`, Zoom active-meeting `Alt+Q`, verified Google Meet tab `Ctrl+W`).
 - **3 Selectable Vanish Animations (0% GPU, pure CPU):**
   - **Smoke Poof** *(default)* — Snappy 54-frame 3D volumetric magician smoke cloud that cleanly engulfs your silhouette and drifts away into soft mist.
   - **Soft Mist** — Minimal, understated vapor dissolve for corporate calls.
@@ -20,11 +29,8 @@ Works locally with **Microsoft Teams**, **Zoom**, **Google Meet**, and **Discord
 - **Studio Virtual Backgrounds & DSLR Bokeh Blur (No Green Screen Needed):**
   - **macOS:** Native **Apple Vision ANE** (`VNGeneratePersonSegmentationRequest`) keeps 100% of hair, ears, and earbuds crisp at ~68 FPS with zero room leak.
   - **Windows / Linux:** MediaPipe 6-class `selfie_multiclass_256x256` segmenter + largest-connected-component isolation + edge-preserving Guided Filter + motion-aware EMA.
-  - Dedicated background gesture thread keeps camera FPS smooth.
-- **Reliable Dual-Engine Namaste Detection (🙏):**
-  - **macOS:** Native **Apple Vision ANE** hand pose (`VNDetectHumanHandPoseRequest`, `~6.8 ms/frame`) resolves both pressed palms separately even edge-on, angled, or half-clipped, paired with `PoseLandmarker` face-zone guards (~0.32s hold).
-  - **Windows / Linux:** MediaPipe `HandLandmarker` + `PoseLandmarker` dual fallback.
-  - Rejects hands on cheeks, hands covering mouth/nose, chin-rests, and talking gestures. Hold Namaste again to smoothly re-appear.
+- **Offline Video Renderer (`--record-out`):**
+  - Pipe any 16:9 or 9:16 portrait MP4 straight through VanishCam's real segmentation + smoke engine without touching your live webcam or saved settings.
 - **Strict Privacy & Security:**
   - Never accesses or requests your microphone (`NSMicrophoneUsageDescription` absent).
   - All MediaPipe model files are SHA-256 verified on download and load.
@@ -35,15 +41,16 @@ Works locally with **Microsoft Teams**, **Zoom**, **Google Meet**, and **Discord
 
 ### Prerequisites
 
-1. **[uv](https://docs.astral.sh/uv/)** (install: `curl -LsSf https://astral.sh/uv/install.sh | sh`) and Python 3.11 or 3.12 (uv downloads Python automatically if needed).
+1. **[uv](https://docs.astral.sh/uv/)** and Python 3.11 or 3.12 (`install_mac.sh` and `install_win.ps1` auto-install Python via `uv`; `install_win.ps1` also auto-installs `uv`).
 2. **Virtual Camera Driver:**
    - **macOS / Windows:** Install [OBS Studio](https://obsproject.com/) (only its virtual camera driver is used — OBS does **not** stay open).
      - macOS via Homebrew: `brew install --cask obs`
+     - Windows via Winget: `winget install OBSProject.OBSStudio`
    - **Linux:** Install and load `v4l2loopback` (`sudo apt install v4l2loopback-dkms && sudo modprobe v4l2loopback exclusive_caps=1`).
 
 ---
 
-### macOS (1-Command Install — Native Menu Bar App)
+### macOS (1-Command Install — Native App)
 
 > Requires **macOS 14+ (Apple Silicon)** and Xcode Command Line Tools (`xcode-select --install`).
 
@@ -73,7 +80,21 @@ cd Vanish-cam
 
 ---
 
-### Windows & Linux (Cross-Platform Interactive Window)
+### Windows (1-Command PowerShell Install)
+
+```powershell
+git clone https://github.com/Virtualriotc/Vanish-cam.git
+cd Vanish-cam
+powershell -ExecutionPolicy Bypass -File .\scripts\install_win.ps1
+```
+
+`install_win.ps1` installs `uv` (if missing), syncs the Python runtime, downloads & SHA-256 verifies models, creates **Desktop** and **Start Menu** shortcuts (`pythonw.exe`, no console window), and launches VanishCam.
+
+- Open **OBS Studio** once → click **Start Virtual Camera** → click **Stop Virtual Camera** → close OBS. Then select **OBS Virtual Camera** in Teams / Zoom / Meet.
+
+---
+
+### Linux (Cross-Platform Interactive Window)
 
 ```bash
 git clone https://github.com/Virtualriotc/Vanish-cam.git
@@ -83,16 +104,33 @@ uv run vanish-cam-setup
 uv run vanish-cam --gui
 ```
 
-- **Windows:** Open **OBS Studio** once → click **Start Virtual Camera** → click **Stop Virtual Camera** → close OBS. Select **OBS Virtual Camera** in Teams / Zoom / Meet.
-- **Linux:** Ensure `v4l2loopback` is loaded; `pyvirtualcam` connects automatically.
+Ensure `v4l2loopback` is loaded; `pyvirtualcam` connects automatically.
 
-**Keyboard Controls (`--gui` mode):**
+**Keyboard Controls (`--gui` mode on Windows & Linux):**
 - `V` — Manual Vanish / Re-appear
+- `T` — Cycle Vanish Gesture (`namaste` → `peace` → `wave`)
 - `M` — Cycle Background Mode (`virtual` → `blur` → `real`)
 - `E` — Cycle Effect Style (`poof` → `mist` → `vortex`)
 - `B` — Capture Empty Room (3s countdown)
-- `G` — Toggle Namaste Gesture Trigger
+- `G` — Toggle Gesture Trigger On / Off
+- `L` — Toggle Leave Call After Vanish (Windows)
 - `Q` / `Esc` — Quit
+
+---
+
+## Rendering Offline Clips (`--record-out`)
+
+Render any 16:9 or 9:16 portrait video through VanishCam's real segmentation + 3D smoke engine (deterministic virtual clock, preserves input dimensions & FPS, never modifies your saved config):
+
+```bash
+# Auto-detect gesture in a clip and vanish into an empty-room image
+uv run vanish-cam --video clip.mp4 --record-out out.mp4 --no-vcam \
+  --gesture peace --effect poof --bg-mode real --bg-image empty_room.jpg --no-reappear
+
+# Or force exact vanish timestamp (seconds) into a Virtual BG
+uv run vanish-cam --video clip.mp4 --record-out out.mp4 --no-vcam \
+  --bg-mode virtual --vanish-at 2.5 --no-reappear
+```
 
 ---
 
@@ -105,7 +143,7 @@ Pick your virtual background **inside VanishCam** (`Virtual BG` → **Choose…*
 ## Development & Tests
 
 ```bash
-# Run full automated test suite (gesture, background leak isolation, VFX, IPC, privacy & memory)
+# Run full automated test suite (gestures, call-leave matching, offline render, background leak isolation, VFX, IPC, privacy & memory)
 uv run pytest -v
 
 # Re-bake 3D volumetric raymarched VFX assets from C++ source (optional)

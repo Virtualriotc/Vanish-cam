@@ -82,7 +82,8 @@ from mediapipe.tasks.python import vision
 
 from vanish_cam.apple_seg import AppleVisionHandDetector, AppleVisionSegmenter
 from vanish_cam.background import BackgroundCompositor
-from vanish_cam.gesture import NamasteTrigger, Point2D
+from vanish_cam.call_leave import leave_active_call_windows
+from vanish_cam.gesture import VALID_GESTURE_MODES, NamasteTrigger, Point2D
 from vanish_cam.models_manifest import EXPECTED_MODEL_SHA256, default_models_dir
 from vanish_cam.vortex import (
     VALID_EFFECT_STYLES,
@@ -91,11 +92,14 @@ from vanish_cam.vortex import (
     effect_durations,
 )
 
-logging.basicConfig(
-    stream=sys.stderr,
-    level=logging.INFO,
-    format="%(levelname)s [engine] %(message)s",
-)
+if sys.stderr is not None:
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=logging.INFO,
+        format="%(levelname)s [engine] %(message)s",
+    )
+else:
+    logging.basicConfig(handlers=[logging.NullHandler()], level=logging.INFO)
 LOG = logging.getLogger("vanish_cam")
 
 EVENT_PREFIX = "@@VANISH@@ "
@@ -136,12 +140,25 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 def emit_event(payload: dict[str, Any]) -> None:
+    if sys.stdout is None:
+        return
     try:
         line = EVENT_PREFIX + json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
         sys.stdout.write(line)
         sys.stdout.flush()
-    except (BrokenPipeError, OSError, ValueError):
+    except (AttributeError, BrokenPipeError, OSError, ValueError):
         pass
+
+
+def _downscale_max_edge(frame: np.ndarray, max_edge: int) -> np.ndarray:
+    h, w = frame.shape[:2]
+    longest = max(h, w)
+    if longest <= max_edge:
+        return frame
+    scale = max_edge / float(longest)
+    nw = max(2, int(round(w * scale)) & ~1)
+    nh = max(2, int(round(h * scale)) & ~1)
+    return cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
 
 
 def _project_root() -> Path:
@@ -287,6 +304,14 @@ class VanishEngine:
         initial_preview: bool = False,
         hold_seconds: float = 0.32,
         effect_style: str | None = None,
+        gesture_mode: str | None = None,
+        bg_mode: str | None = None,
+        bg_image: str | None = None,
+        record_out: str | None = None,
+        vanish_at: float | None = None,
+        no_reappear: bool = False,
+        leave_call_after_vanish: bool | None = None,
+        auto_match_video_dims: bool = False,
         gui_mode: bool = False,
     ) -> None:
         if width < 160 or height < 90:
@@ -300,11 +325,33 @@ class VanishEngine:
         if camera_index < 0:
             raise ValueError(f"Invalid camera_index: {camera_index}")
 
+        # For offline video rendering (--video + --record-out), preserve source aspect ratio
+        # (including 9:16 portrait Veo/Kling/Reels clips!) and native FPS when caller didn't override.
+        if video_path and record_out and auto_match_video_dims:
+            probe = cv2.VideoCapture(video_path)
+            if probe.isOpened():
+                pw = int(round(probe.get(cv2.CAP_PROP_FRAME_WIDTH) or 0))
+                ph = int(round(probe.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0))
+                pfps = float(probe.get(cv2.CAP_PROP_FPS) or 0.0)
+                probe.release()
+                if pw >= 160 and ph >= 90:
+                    width = max(160, pw & ~1)
+                    height = max(90, ph & ~1)
+                if math.isfinite(pfps) and 10.0 <= pfps <= 120.0:
+                    fps = int(round(pfps))
+
         self.width = int(width)
         self.height = int(height)
         self.fps = int(fps)
         self.camera_index = int(camera_index)
         self.video_path = video_path
+        self.record_out = record_out
+        self._offline_render = bool(video_path and record_out)
+        self._vanish_at: float | None = (
+            float(vanish_at) if (vanish_at is not None and math.isfinite(vanish_at) and vanish_at >= 0.0) else None
+        )
+        self._vanish_at_fired = False
+        self._no_reappear = bool(no_reappear)
         self.models_dir = models_dir or _default_models_dir()
         self.bg_path = bg_path
         self.virtual_bg_path = virtual_bg_path or (bg_path.parent / "virtual_bg.jpg")
@@ -316,12 +363,15 @@ class VanishEngine:
         self.gui_mode = bool(gui_mode)
 
         self.state = EngineState.LIVE
-        self.bg_mode = BgMode.VIRTUAL if self.gui_mode else BgMode.REAL
+        self.bg_mode = BgMode.VIRTUAL if (self.gui_mode or self._offline_render) else BgMode.REAL
         self.effect_style: str = "poof"
+        self.gesture_mode: str = "namaste"
+        self.onboarding_done: bool = False
+        self.leave_call_after_vanish: bool = False
         self.virtual_bg_label = "Mountains"
         self.bg_revision: int = 0
         self.gesture_enabled = True
-        self.reappear_gesture = True
+        self.reappear_gesture = not self._no_reappear
         self._gui_notice: str = ""
         self._gui_notice_until: float = 0.0
 
@@ -382,20 +432,32 @@ class VanishEngine:
         self._gesture_pending_trigger: bool = False
         self._gesture_reset_requested: bool = False
         self._gesture_reinit_requested: bool = False
+        self._gesture_mode_pending: str | None = None
         self._gesture_suppress_until: float = -1e9
         self._gesture_thread: threading.Thread | None = None
 
         self._cap: cv2.VideoCapture | None = None
         self._vcam: pyvirtualcam.Camera | None = None
+        self._writer: cv2.VideoWriter | None = None
 
         self._load_saved_config()
         if effect_style in VALID_EFFECT_STYLES:
             self.effect_style = effect_style
+        if gesture_mode in VALID_GESTURE_MODES:
+            self.gesture_mode = gesture_mode
+        if bg_mode in (BgMode.VIRTUAL.value, BgMode.BLUR.value, BgMode.REAL.value):
+            self.bg_mode = BgMode(bg_mode)
+        if leave_call_after_vanish is not None:
+            self.leave_call_after_vanish = bool(leave_call_after_vanish)
+        self._namaste.set_mode(self.gesture_mode)
         self._vortex.set_style(self.effect_style)
         self._vanish_duration, self._reappear_duration = effect_durations(self.effect_style)
         self._load_saved_background()
         self._load_saved_virtual_bg()
-        self._publish_target_thumbnail()
+        if bg_image:
+            self._load_ephemeral_bg_image(bg_image)
+        if not self._offline_render:
+            self._publish_target_thumbnail()
 
     # MARK: - Background Persistence & Target Selection
 
@@ -411,6 +473,13 @@ class VanishEngine:
                 raw_effect = cfg.get("effect_style")
                 if raw_effect in VALID_EFFECT_STYLES:
                     self.effect_style = raw_effect
+                raw_gest = cfg.get("gesture_mode")
+                if raw_gest in VALID_GESTURE_MODES:
+                    self.gesture_mode = raw_gest
+                if isinstance(cfg.get("onboarding_done"), bool):
+                    self.onboarding_done = cfg["onboarding_done"]
+                if isinstance(cfg.get("leave_call_after_vanish"), bool):
+                    self.leave_call_after_vanish = cfg["leave_call_after_vanish"]
                 label = cfg.get("virtual_bg_label")
                 if isinstance(label, str) and label.strip():
                     self.virtual_bg_label = label[:48]
@@ -418,18 +487,49 @@ class VanishEngine:
             LOG.warning("Could not load config.json: %s", exc)
 
     def _save_config(self) -> None:
+        if self._offline_render:
+            return
         try:
-            payload = json.dumps(
+            existing: dict[str, Any] = {}
+            if self.config_path.exists():
+                try:
+                    loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    pass
+            existing.update(
                 {
                     "bg_mode": self.bg_mode.value,
                     "effect_style": self.effect_style,
                     "virtual_bg_label": self.virtual_bg_label,
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
+                    "gesture_mode": self.gesture_mode,
+                    "onboarding_done": self.onboarding_done,
+                    "leave_call_after_vanish": self.leave_call_after_vanish,
+                }
+            )
+            payload = json.dumps(existing, separators=(",", ":")).encode("utf-8")
             _atomic_write_private(self.config_path, payload)
         except Exception as exc:
             LOG.warning("Could not save config.json: %s", exc)
+
+    def _load_ephemeral_bg_image(self, path_str: str) -> None:
+        """Load an in-memory background override for --record-out without mutating user config."""
+        try:
+            p = Path(path_str).expanduser().resolve()
+            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                LOG.warning("Could not read --bg-image %s", path_str)
+                return
+            fitted = fit_bgr_frame(img, self.width, self.height)
+            if self.bg_mode == BgMode.VIRTUAL:
+                self._virtual_bg = fitted
+                self.virtual_bg_label = p.stem[:42]
+            else:
+                self._clean_bg = fitted
+                self._blurred_clean_bg = self._bg_comp.make_blurred_bg(fitted)
+        except Exception as exc:
+            LOG.warning("Failed to load --bg-image: %s", exc)
 
     def _load_saved_background(self) -> None:
         try:
@@ -585,6 +685,11 @@ class VanishEngine:
 
     def _reset_namaste_async(self, suppress_seconds: float | None = None, now: float = 0.0) -> None:
         self._namaste_progress = 0.0
+        if self._offline_render:
+            self._namaste.reset()
+            if suppress_seconds is not None and math.isfinite(now):
+                self._namaste.suppress(now, seconds=suppress_seconds)
+            return
         with self._gesture_lock:
             self._gesture_pending_trigger = False
             self._gesture_reset_requested = True
@@ -604,10 +709,12 @@ class VanishEngine:
             with self._gesture_lock:
                 reinit = self._gesture_reinit_requested
                 reset = self._gesture_reset_requested
+                pending_mode = self._gesture_mode_pending
                 suppress_until = self._gesture_suppress_until
                 slot = self._gesture_frame_slot
                 self._gesture_reinit_requested = False
                 self._gesture_reset_requested = False
+                self._gesture_mode_pending = None
                 self._gesture_frame_slot = None
 
             if reinit:
@@ -623,6 +730,10 @@ class VanishEngine:
                     self._init_detectors()
                 except Exception as exc:
                     LOG.warning("Detector reinit failed: %s", exc)
+
+            if pending_mode is not None:
+                self._namaste.set_mode(pending_mode)
+                self._namaste_progress = 0.0
 
             if reset:
                 self._namaste.reset()
@@ -858,10 +969,7 @@ class VanishEngine:
 
         if not used_apple_hands and self._hand_landmarker is not None:
             try:
-                hand_rgb = cv2.cvtColor(
-                    cv2.resize(bgr_frame, (640, 360), interpolation=cv2.INTER_LINEAR),
-                    cv2.COLOR_BGR2RGB,
-                )
+                hand_rgb = cv2.cvtColor(_downscale_max_edge(bgr_frame, 640), cv2.COLOR_BGR2RGB)
                 mp_hand_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=hand_rgb)
                 ts_ms = max(self._last_hand_ts_ms + 1, int(now * 1000))
                 self._last_hand_ts_ms = ts_ms
@@ -875,12 +983,10 @@ class VanishEngine:
             except Exception as exc:
                 LOG.warning("HandLandmarker inference error: %s", exc)
 
-        if self._pose_landmarker is not None:
+        # Skip PoseLandmarker when in peace/wave mode (saves ~8ms/frame CPU; pose only needed for namaste)
+        if self._pose_landmarker is not None and self._namaste.gesture_mode == "namaste":
             try:
-                pose_rgb = cv2.cvtColor(
-                    cv2.resize(bgr_frame, (384, 216), interpolation=cv2.INTER_LINEAR),
-                    cv2.COLOR_BGR2RGB,
-                )
+                pose_rgb = cv2.cvtColor(_downscale_max_edge(bgr_frame, 384), cv2.COLOR_BGR2RGB)
                 mp_pose_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=pose_rgb)
                 ts_ms = max(self._last_pose_ts_ms + 1, int(now * 1000))
                 self._last_pose_ts_ms = ts_ms
@@ -904,7 +1010,8 @@ class VanishEngine:
         self._last_hands_count = upd.hands_count
         if upd.triggered:
             LOG.info(
-                "Namaste triggered (source=%s, nH=%d, backend=%s)",
+                "Gesture triggered (mode=%s, source=%s, nH=%d, backend=%s)",
+                self._namaste.gesture_mode,
                 upd.source,
                 upd.hands_count,
                 "apple" if used_apple_hands else "mediapipe",
@@ -969,8 +1076,7 @@ class VanishEngine:
         self._capture_count = 0
         self._quit_after_capture = quit_after
         self.state = EngineState.CAPTURING
-        self._namaste.reset()
-        self._namaste_progress = 0.0
+        self._reset_namaste_async()
         LOG.info("State -> CAPTURING (delay=%.1fs quit_after=%s)", clamped, quit_after)
         self._emit_status(now)
 
@@ -1060,6 +1166,32 @@ class VanishEngine:
                 self.gesture_enabled = val
                 self._reset_namaste_async()
                 self._emit_status(now)
+        elif cmd == "set_gesture_mode":
+            raw_gm = cmd_obj.get("mode")
+            if isinstance(raw_gm, str) and raw_gm in VALID_GESTURE_MODES:
+                self.gesture_mode = raw_gm
+                with self._gesture_lock:
+                    self._gesture_mode_pending = raw_gm
+                    self._gesture_pending_trigger = False
+                    self._gesture_reset_requested = True
+                    self._gesture_frame_slot = None
+                self._namaste_progress = 0.0
+                self._gesture_event.set()
+                self._save_config()
+                LOG.info("Gesture mode -> %s", self.gesture_mode)
+                self._emit_status(now)
+        elif cmd == "set_leave_call":
+            val = cmd_obj.get("enabled")
+            if isinstance(val, bool):
+                self.leave_call_after_vanish = val
+                self._save_config()
+                self._emit_status(now)
+        elif cmd == "set_onboarding_done":
+            val = cmd_obj.get("done")
+            if isinstance(val, bool):
+                self.onboarding_done = val
+                self._save_config()
+                self._emit_status(now)
         elif cmd == "set_reappear_gesture":
             val = cmd_obj.get("enabled")
             if isinstance(val, bool):
@@ -1086,8 +1218,6 @@ class VanishEngine:
                     self._cap = new_cap
                     self.camera_index = raw_idx
                     self._cancel_capture("Camera changed — capture canceled.")
-                    self._namaste.reset()
-                    self._namaste_progress = 0.0
                     self._reset_detectors()
                     self._emit_status(now)
                 except Exception as exc:
@@ -1123,6 +1253,9 @@ class VanishEngine:
                 "vcam_device": self.vcam_device,
                 "vcam_error": self.vcam_error,
                 "gesture_enabled": self.gesture_enabled,
+                "gesture_mode": self.gesture_mode,
+                "onboarding_done": self.onboarding_done,
+                "leave_call_after_vanish": self.leave_call_after_vanish,
                 "reappear_gesture": self.reappear_gesture,
                 "preview_enabled": self.preview_enabled,
                 "camera_index": self.camera_index,
@@ -1224,12 +1357,26 @@ class VanishEngine:
             except Exception as exc:
                 LOG.warning("Command handling error: %s", exc)
 
+    def _open_record_writer(self) -> cv2.VideoWriter | None:
+        if not self.record_out:
+            return None
+        out_path = Path(self.record_out).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        for codec in ("avc1", "mp4v"):
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            writer = cv2.VideoWriter(str(out_path), fourcc, float(self.fps), (self.width, self.height))
+            if writer.isOpened():
+                LOG.info("Recording output video: %s (%dx%d @ %dfps, %s)", out_path, self.width, self.height, self.fps, codec)
+                return writer
+            writer.release()
+        raise RuntimeError(f"Could not open video writer for {out_path}")
+
     def _read_next_frame(self) -> np.ndarray | None:
         if self._cap is None:
             return None
         ok, frame = self._cap.read()
         if not ok or frame is None:
-            if self.video_path:
+            if self.video_path and not self._offline_render:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
@@ -1278,6 +1425,8 @@ class VanishEngine:
         try:
             self._cap = self._open_camera(self.camera_index)
             self._init_detectors()
+            if self.record_out:
+                self._writer = self._open_record_writer()
             self._open_vcam()
             if not self.vcam_ready and not self.no_vcam:
                 self._next_vcam_reconnect_at = time.monotonic() + 3.0
@@ -1287,17 +1436,18 @@ class VanishEngine:
             self._cleanup()
             return 1
 
-        if not self.gui_mode and not sys.stdin.isatty():
+        if not self.gui_mode and not self._offline_render and sys.stdin is not None and not sys.stdin.isatty():
             threading.Thread(target=self._stdin_loop, daemon=True).start()
 
-        self._gesture_thread = threading.Thread(target=self._gesture_worker_loop, daemon=True)
-        self._gesture_thread.start()
+        if not self._offline_render:
+            self._gesture_thread = threading.Thread(target=self._gesture_worker_loop, daemon=True)
+            self._gesture_thread.start()
 
-        now = time.monotonic()
+        now = 0.0 if self._offline_render else time.monotonic()
         self._emit_status(now)
 
         fps_frames = 0
-        fps_t0 = now
+        fps_t0 = time.monotonic()
         measured_fps = float(self.fps)
         last_status_emit = now
         last_preview_emit = 0.0
@@ -1305,12 +1455,17 @@ class VanishEngine:
         consecutive_read_failures = 0
         stall_notified = False
         next_reconnect_at = 0.0
+        offline_frame_idx = 0
+        offline_detect_stride = max(1, int(round(self.fps / 20.0)))
 
         try:
             while not self._stop_requested:
                 loop_start = time.monotonic()
                 frame = self._read_next_frame()
-                now = time.monotonic()
+                if self._offline_render and frame is None:
+                    LOG.info("Finished offline render (%d frames -> %s)", offline_frame_idx, self.record_out)
+                    break
+                now = (offline_frame_idx / float(self.fps)) if self._offline_render else time.monotonic()
 
                 if frame is None:
                     self._drain_commands(None, now)
@@ -1410,9 +1565,16 @@ class VanishEngine:
 
                 elif self.state == EngineState.LIVE:
                     output_frame, _ = self._compose_live_view(frame)
-                    # Poll completed background trigger immediately (0ms lag); submit frames at 20 Hz
-                    if self.gesture_enabled:
-                        if self._pop_gesture_trigger():
+                    if self._vanish_at is not None and not self._vanish_at_fired and now >= self._vanish_at:
+                        self._vanish_at_fired = True
+                        self._start_vanish(frame, now)
+                    elif self.gesture_enabled:
+                        if self._offline_render:
+                            if offline_frame_idx % offline_detect_stride == 0:
+                                trig, _ = self._detect_namaste(frame, now)
+                                if trig:
+                                    self._start_vanish(frame, now)
+                        elif self._pop_gesture_trigger():
                             self._start_vanish(frame, now)
                         elif (now - self._last_detect_at) >= 0.05:
                             self._last_detect_at = now
@@ -1438,6 +1600,20 @@ class VanishEngine:
                             self._reset_namaste_async(suppress_seconds=1.2, now=now)
                             LOG.info("State -> VANISHED")
                             self._emit_status(now, measured_fps)
+                            if (
+                                self.leave_call_after_vanish
+                                and not self._offline_render
+                                and sys.platform == "win32"
+                            ):
+                                def _win_leave() -> None:
+                                    time.sleep(0.35)
+                                    if self.state == EngineState.VANISHED:
+                                        ok, msg = leave_active_call_windows()
+                                        LOG.info("Windows leave-call: ok=%s msg=%s", ok, msg)
+                                        self._gui_notice = msg
+                                        self._gui_notice_until = time.monotonic() + 3.5
+
+                                threading.Thread(target=_win_leave, daemon=True).start()
 
                 elif self.state == EngineState.VANISHED:
                     target = self._active_vanish_target()
@@ -1448,7 +1624,12 @@ class VanishEngine:
                     else:
                         output_frame = self._vortex.apply_live_grain(target)
                         if self.gesture_enabled and self.reappear_gesture:
-                            if self._pop_gesture_trigger():
+                            if self._offline_render:
+                                if offline_frame_idx % offline_detect_stride == 0:
+                                    trig, _ = self._detect_namaste(frame, now)
+                                    if trig:
+                                        self._start_reappear(frame, now)
+                            elif self._pop_gesture_trigger():
                                 self._start_reappear(frame, now)
                             elif (now - self._last_detect_at) >= 0.05:
                                 self._last_detect_at = now
@@ -1476,41 +1657,46 @@ class VanishEngine:
                             self._emit_status(now, measured_fps)
 
                 self._last_output_frame = output_frame
+                if self._writer is not None:
+                    self._writer.write(np.ascontiguousarray(output_frame, dtype=np.uint8))
+                offline_frame_idx += 1
                 self._send_vcam_safe(output_frame, now)
 
-                if self.preview_enabled and (now - last_preview_emit) >= 0.033:
+                if self.preview_enabled and not self._offline_render and (now - last_preview_emit) >= 0.033:
                     self._write_preview(output_frame, now)
                     last_preview_emit = now
 
                 if self.gui_mode:
                     self._render_gui_window(output_frame, now)
 
-                status_period = (
-                    0.12
-                    if (self.state == EngineState.CAPTURING or self._namaste_progress > 0.0)
-                    else 0.75
-                )
-                if (now - last_status_emit) >= status_period:
-                    self._emit_status(now, measured_fps)
-                    last_status_emit = now
+                if not self._offline_render:
+                    status_period = (
+                        0.12
+                        if (self.state == EngineState.CAPTURING or self._namaste_progress > 0.0)
+                        else 0.75
+                    )
+                    if (now - last_status_emit) >= status_period:
+                        self._emit_status(now, measured_fps)
+                        last_status_emit = now
 
-                fps_frames += 1
-                if (now - fps_t0) >= 2.0:
-                    measured_fps = fps_frames / (now - fps_t0)
-                    fps_frames = 0
-                    fps_t0 = now
+                    fps_frames += 1
+                    wall_now = time.monotonic()
+                    if (wall_now - fps_t0) >= 2.0:
+                        measured_fps = fps_frames / (wall_now - fps_t0)
+                        fps_frames = 0
+                        fps_t0 = wall_now
 
-                if self._vcam is not None:
-                    try:
-                        self._vcam.sleep_until_next_frame()
-                    except Exception:
+                    if self._vcam is not None:
+                        try:
+                            self._vcam.sleep_until_next_frame()
+                        except Exception:
+                            elapsed = time.monotonic() - loop_start
+                            if elapsed < frame_interval:
+                                time.sleep(frame_interval - elapsed)
+                    else:
                         elapsed = time.monotonic() - loop_start
                         if elapsed < frame_interval:
                             time.sleep(frame_interval - elapsed)
-                else:
-                    elapsed = time.monotonic() - loop_start
-                    if elapsed < frame_interval:
-                        time.sleep(frame_interval - elapsed)
         except Exception as exc:
             LOG.exception("Unhandled runtime exception in engine loop")
             emit_event({"type": "fatal", "message": f"{type(exc).__name__}: {exc}"})
@@ -1523,12 +1709,14 @@ class VanishEngine:
     def _render_gui_window(self, output_bgr: np.ndarray, now: float) -> None:
         """Cross-platform OpenCV control window (--gui) for Windows, Linux, and macOS CLI."""
         disp = cv2.flip(cv2.resize(output_bgr, (960, 540), interpolation=cv2.INTER_LINEAR), 1)
-        status = f"{self.state.value} | BG:{self.bg_mode.value} | FX:{self.effect_style}"
+        status = f"{self.state.value} | BG:{self.bg_mode.value} | FX:{self.effect_style} | G:{self.gesture_mode}"
+        if self.leave_call_after_vanish:
+            status += " | AutoLeave:ON"
         if self.vcam_ready and self.vcam_device:
             status += f" | {self.vcam_device}"
         else:
             status += " | Preview Only"
-        hints = "[V] Vanish  [M] Mode  [E] Effect  [B] Capture Room  [G] Gesture  [Q] Quit"
+        hints = "[V] Vanish  [T] Gesture  [M] Mode  [E] Effect  [B] Room  [L] LeaveCall  [Q] Quit"
         cv2.rectangle(disp, (0, 0), (960, 34), (20, 22, 26), -1)
         cv2.putText(disp, status, (12, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (235, 240, 245), 1, cv2.LINE_AA)
         cv2.rectangle(disp, (0, 508), (960, 540), (20, 22, 26), -1)
@@ -1566,6 +1754,15 @@ class VanishEngine:
             self._handle_command({"cmd": "capture_bg", "delay": 3.0}, self._last_live_frame, now)
         elif ch == "g":
             self._handle_command({"cmd": "set_gesture", "enabled": not self.gesture_enabled}, self._last_live_frame, now)
+        elif ch == "t":
+            nxt_g = VALID_GESTURE_MODES[(VALID_GESTURE_MODES.index(self.gesture_mode) + 1) % len(VALID_GESTURE_MODES)]
+            self._handle_command({"cmd": "set_gesture_mode", "mode": nxt_g}, self._last_live_frame, now)
+            self._gui_notice = f"Vanish gesture: {nxt_g}"
+            self._gui_notice_until = now + 2.5
+        elif ch == "l":
+            self._handle_command({"cmd": "set_leave_call", "enabled": not self.leave_call_after_vanish}, self._last_live_frame, now)
+            self._gui_notice = f"Leave call after vanish: {'ON' if self.leave_call_after_vanish else 'OFF'}"
+            self._gui_notice_until = now + 2.5
 
     def _cleanup(self) -> None:
         self._stop_requested = True
@@ -1579,6 +1776,12 @@ class VanishEngine:
             except Exception:
                 pass
         _unlink_quiet(self.preview_path)
+        if self._writer is not None:
+            try:
+                self._writer.release()
+            except Exception:
+                pass
+            self._writer = None
         if self._vcam is not None:
             try:
                 self._vcam.close()
@@ -1607,32 +1810,60 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="VanishCam lightweight virtual camera worker")
     parser.add_argument("--camera", type=int, default=0, help="Webcam index (default: 0)")
     parser.add_argument("--video", type=str, default=None, help="Optional video file path for testing")
-    parser.add_argument("--width", type=int, default=1280)
-    parser.add_argument("--height", type=int, default=720)
-    parser.add_argument("--fps", type=int, default=30)
-    parser.add_argument("--hold", type=float, default=0.32, help="Namaste hold seconds (default: 0.32)")
+    parser.add_argument("--width", type=int, default=None)
+    parser.add_argument("--height", type=int, default=None)
+    parser.add_argument("--fps", type=int, default=None)
+    parser.add_argument("--hold", type=float, default=0.32, help="Gesture hold seconds (default: 0.32)")
     parser.add_argument(
         "--effect",
         choices=VALID_EFFECT_STYLES,
         default=None,
         help="Vanish animation style: poof (Smoke Poof), mist (Soft Mist), vortex (Dust Devil)",
     )
+    parser.add_argument(
+        "--gesture",
+        choices=VALID_GESTURE_MODES,
+        default=None,
+        help="Vanish gesture trigger: namaste, peace, or wave",
+    )
+    parser.add_argument("--bg-mode", choices=("virtual", "blur", "real"), default=None)
+    parser.add_argument("--bg-image", type=str, default=None, help="Custom background image path (in-memory for --record-out)")
+    parser.add_argument(
+        "--record-out",
+        "--demo-render",
+        dest="record_out",
+        type=str,
+        default=None,
+        help="Write rendered output video to MP4 path (deterministic offline render when paired with --video)",
+    )
+    parser.add_argument("--vanish-at", type=float, default=None, help="Force vanish at video timestamp in seconds")
+    parser.add_argument("--no-reappear", action="store_true", help="Disable reappear gesture (ideal for single-vanish clips)")
+    parser.add_argument("--leave-call", action="store_true", help="Opt-in: leave active Teams/Zoom/Meet call after vanishing")
     parser.add_argument("--no-vcam", action="store_true", help="Run without virtual camera output")
     parser.add_argument("--preview", action="store_true", help="Write local preview frames")
     parser.add_argument("--gui", action="store_true", help="Open cross-platform interactive preview window")
     args = parser.parse_args(argv)
 
+    auto_match = bool(args.video and args.record_out and args.width is None and args.height is None and args.fps is None)
     try:
         engine = VanishEngine(
-            width=args.width,
-            height=args.height,
-            fps=args.fps,
+            width=1280 if args.width is None else args.width,
+            height=720 if args.height is None else args.height,
+            fps=30 if args.fps is None else args.fps,
             camera_index=args.camera,
             video_path=args.video,
             no_vcam=args.no_vcam,
             initial_preview=args.preview,
             hold_seconds=args.hold,
             effect_style=args.effect,
+            gesture_mode=args.gesture,
+            bg_mode=args.bg_mode,
+            bg_image=args.bg_image,
+            record_out=args.record_out,
+            vanish_at=args.vanish_at,
+            no_reappear=args.no_reappear,
+            leave_call_after_vanish=True if args.leave_call else None,
+            auto_match_video_dims=auto_match,
             gui_mode=args.gui,
         )
     except ValueError as exc:

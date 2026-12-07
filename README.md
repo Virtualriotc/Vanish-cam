@@ -2,10 +2,6 @@
 
 **Disappear from any video call with a Namaste (🙏) gesture — in a smooth 3D cloud of smoke, while staying in the call with your mic untouched.**
 
-<p align="center">
-  <img src="assets/demo.gif" alt="VanishCam live demo: hold Namaste on a video call and vanish in a 3D cloud of smoke" width="760" />
-</p>
-
 Works locally with **Microsoft Teams**, **Zoom**, **Google Meet**, and **Discord** on **macOS (Apple Silicon, macOS 14+)**, **Windows (x64)**, and **Linux (x64 / arm64)** — 100% offline, 0% GPU, zero cloud calls, zero microphone access.
 
 ---

@@ -1,0 +1,9 @@
+.venv/
+.build/
+dist/
+models/
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+*.dylib

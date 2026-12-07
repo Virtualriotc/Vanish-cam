@@ -11,7 +11,11 @@
 
 <br />
 
-<img src="assets/app_preview.jpg" alt="VanishCam native macOS app mid-vanish with 3D volumetric smoke" width="760" />
+<img src="assets/demo.gif" alt="VanishCam live demo: flashing a peace sign vanishes you from a team video call in a 3D cloud of smoke" width="780" />
+
+<br />
+
+*Flash a **✌️ Peace Sign**, **🙏 Namaste**, or **👋 Wave** → vanish in real 0% GPU 3D volumetric smoke → optionally leave the call automatically.*
 
 </div>
 
@@ -36,6 +40,10 @@
   - Fixed `704×556` live 16:9 preview & control window + lightweight menu bar dropdown (`0.0% CPU` when turned off).
   - Built-in **3-step Guided Setup** (camera & virtual camera check → gesture, background & effect picker → live test bar).
   - 1-click built-in backgrounds (**Mountains**, **Office**, **Studio**), DSLR **Blur**, **Real Room**, or **Choose…** for any custom HEIC/PNG/JPG/WebP image (defaults directly to Teams' Backgrounds folder on macOS).
+
+<p align="center">
+  <img src="assets/app_preview.jpg" alt="VanishCam native macOS app control panel" width="680" />
+</p>
 
 ---
 

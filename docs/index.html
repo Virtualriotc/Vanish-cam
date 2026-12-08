@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VanishCam — Disappear from Zoom, Teams &amp; Meet in 3D Smoke</title>
+  <meta name="description" content="Free MIT open-source offline virtual camera for macOS, Windows, and Linux. Flash a peace sign, namaste, or wave to vanish from video calls in 0% GPU 3D volumetric smoke." />
+  <meta property="og:title" content="VanishCam — Disappear from Zoom, Teams & Meet in 3D Smoke" />
+  <meta property="og:description" content="Flash a peace sign, namaste, or wave to vanish in 0% GPU 3D volumetric smoke. 100% offline, zero microphone access, MIT open source." />
+  <meta property="og:image" content="https://raw.githubusercontent.com/Virtualriotc/Vanish-cam/main/assets/app_preview.jpg" />
+  <meta property="og:type" content="website" />
+  <style>
+    :root {
+      --bg: #0a0b0e;
+      --surface: #12141a;
+      --surface-2: #181b23;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #f3f5f9;
+      --muted: #98a2b3;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #34d399;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", system-ui, sans-serif;
+      background: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(59, 130, 246, 0.14), transparent), var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 0 22px; }
+    nav {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 20px 0; border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -0.02em; color: var(--text); text-decoration: none; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px rgba(52, 211, 153, 0.6); }
+    .nav-links { display: flex; align-items: center; gap: 18px; }
+    .nav-links a { color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 500; transition: color 0.15s; }
+    .nav-links a:hover { color: var(--text); }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 14px;
+      text-decoration: none; cursor: pointer; border: 1px solid transparent; transition: all 0.15s;
+    }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn-ghost { background: var(--surface); color: var(--text); border-color: var(--border); }
+    .btn-ghost:hover { background: var(--surface-2); border-color: rgba(255,255,255,0.18); }
+
+    .hero { text-align: center; padding: 64px 0 36px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+      color: #cbd5e1; background: rgba(255,255,255,0.05); border: 1px solid var(--border);
+      margin-bottom: 22px;
+    }
+    h1 {
+      font-size: clamp(32px, 5.2vw, 54px); font-weight: 800; letter-spacing: -0.035em;
+      line-height: 1.08; max-width: 800px; margin: 0 auto 18px;
+    }
+    .sub {
+      font-size: clamp(16px, 2vw, 18.5px); color: var(--muted); max-width: 640px;
+      margin: 0 auto 28px;
+    }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 40px; }
+
+    .stage {
+      position: relative; border-radius: 16px; overflow: hidden;
+      border: 1px solid var(--border); background: #0f1116;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+    }
+    .stage video { display: block; width: 100%; height: auto; }
+    .mute-btn {
+      position: absolute; right: 14px; bottom: 14px;
+      background: rgba(12, 14, 18, 0.78); color: #e2e8f0;
+      border: 1px solid rgba(255,255,255,0.16); border-radius: 999px;
+      padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
+    .mute-btn:hover { background: rgba(24, 28, 36, 0.92); }
+
+    .section { padding: 56px 0; }
+    .section h2 { font-size: 26px; font-weight: 750; letter-spacing: -0.025em; margin-bottom: 22px; text-align: center; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px;
+    }
+    .card h3 { font-size: 16px; font-weight: 700; margin-bottom: 8px; }
+    .card p { font-size: 14px; color: var(--muted); }
+    .metric { font-size: 12px; font-weight: 700; color: var(--green); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; }
+
+    .preview-shot {
+      display: block; width: 100%; max-width: 740px; margin: 28px auto 0;
+      border-radius: 14px; border: 1px solid var(--border);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }
+
+    .install-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+      padding: 24px; max-width: 760px; margin: 0 auto;
+    }
+    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .tab {
+      padding: 7px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+      background: transparent; color: var(--muted); border: 1px solid var(--border); cursor: pointer;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .code-wrap {
+      position: relative; background: #090b0f; border: 1px solid var(--border);
+      border-radius: 10px; padding: 16px 84px 16px 16px; overflow-x: auto;
+    }
+    pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 13px; color: #dbeafe; line-height: 1.6; }
+    .copy-btn {
+      position: absolute; top: 12px; right: 12px;
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .copy-btn:hover { background: #232836; }
+    .note { font-size: 13px; color: var(--muted); margin-top: 12px; }
+
+    footer {
+      border-top: 1px solid var(--border); padding: 30px 0 44px;
+      text-align: center; font-size: 13px; color: var(--muted);
+    }
+    footer a { color: #cbd5e1; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <a class="brand" href="#"><span class="dot"></span>VanishCam</a>
+      <div class="nav-links">
+        <a href="#features">How it works</a>
+        <a href="#install">Install</a>
+        <a class="btn btn-primary" href="https://github.com/Virtualriotc/Vanish-cam" target="_blank" rel="noopener">★ Star on GitHub</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <div class="pill">MIT Open Source · 100% Offline · 0% GPU · Zero Mic Access</div>
+      <h1>Disappear from Zoom, Teams, or Meet in a 3D cloud of smoke.</h1>
+      <p class="sub">Flash a peace sign, namaste, or wave at your webcam. VanishCam engulfs you in pre-raymarched 3D smoke, leaves your empty chair or virtual background behind, and can leave the call for you.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="https://github.com/Virtualriotc/Vanish-cam" target="_blank" rel="noopener">★ Star free on GitHub</a>
+        <a class="btn btn-ghost" href="#install">1-Command Install</a>
+      </div>
+
+      <div class="stage">
+        <video id="demoVideo" src="demo.mp4" autoplay loop muted playsinline preload="auto"></video>
+        <button class="mute-btn" id="muteBtn" type="button">Unmute SFX</button>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <h2>Engineered to stay fast during real calls</h2>
+      <div class="grid">
+        <div class="card">
+          <div class="metric">Apple Vision ANE · ~68 FPS</div>
+          <h3>3 Hot-Swappable Gestures</h3>
+          <p>Trigger with a Peace Sign, Namaste, or Wave Goodbye. Native Apple Vision hand pose (~6.8 ms) plus face-zone guards ignore chin rests, mouth covers, and talking.</p>
+        </div>
+        <div class="card">
+          <div class="metric">Pre-Raymarched C++ · 0% GPU</div>
+          <h3>3 Volumetric Effects</h3>
+          <p>Smoke Poof, Soft Mist, and Dust Devil sprite sheets are raymarched offline from C++ and composited on CPU so they never fight Zoom or Teams video encoding.</p>
+        </div>
+        <div class="card">
+          <div class="metric">0.0% Idle CPU · Zero Mic</div>
+          <h3>Private by Construction</h3>
+          <p>No microphone usage description in the app bundle (verified in CI), zero telemetry, SHA-256 pinned models, and optional Accessibility call-leave disabled by default.</p>
+        </div>
+      </div>
+
+      <img class="preview-shot" src="app_preview.jpg" alt="VanishCam native macOS SwiftUI control panel" />
+    </section>
+
+    <section class="section" id="install">
+      <h2>Quick Start</h2>
+      <div class="install-box">
+        <div class="tabs">
+          <button class="tab active" data-os="mac" type="button">macOS (Apple Silicon)</button>
+          <button class="tab" data-os="win" type="button">Windows</button>
+          <button class="tab" data-os="linux" type="button">Linux</button>
+        </div>
+        <div class="code-wrap">
+          <pre id="installCode">git clone https://github.com/Virtualriotc/Vanish-cam.git
+cd Vanish-cam
+./scripts/install_mac.sh</pre>
+          <button class="copy-btn" id="copyBtn" type="button">Copy</button>
+        </div>
+        <p class="note" id="installNote">Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools, and OBS Studio installed once for its virtual camera driver (OBS stays closed during calls).</p>
+      </div>
+    </section>
+
+    <footer>
+      MIT Licensed · Built by <a href="https://github.com/Virtualriotc/Vanish-cam" target="_blank" rel="noopener">@Virtualriotc</a> ·
+      <a href="https://github.com/Virtualriotc/Vanish-cam/releases" target="_blank" rel="noopener">Releases</a> ·
+      <a href="https://github.com/Virtualriotc/Vanish-cam/blob/main/README_ZH.md" target="_blank" rel="noopener">简体中文</a>
+    </footer>
+  </div>
+
+  <script>
+    const snippets = {
+      mac: {
+        code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\n./scripts/install_mac.sh",
+        note: "Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools, and OBS Studio installed once for its virtual camera driver (OBS stays closed during calls)."
+      },
+      win: {
+        code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\npowershell -ExecutionPolicy Bypass -File .\\scripts\\install_win.ps1",
+        note: "Auto-installs uv, downloads SHA-256 verified models, and creates console-free Desktop & Start Menu shortcuts. Uses OBS Virtual Camera driver."
+      },
+      linux: {
+        code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\nuv sync && uv run vanish-cam-setup\nuv run vanish-cam --gui",
+        note: "Works with v4l2loopback (sudo apt install v4l2loopback-dkms && sudo modprobe v4l2loopback exclusive_caps=1)."
+      }
+    };
+    const codeEl = document.getElementById("installCode");
+    const noteEl = document.getElementById("installNote");
+    const copyBtn = document.getElementById("copyBtn");
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        const s = snippets[btn.dataset.os];
+        codeEl.textContent = s.code;
+        noteEl.textContent = s.note;
+        copyBtn.textContent = "Copy";
+      });
+    });
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(codeEl.textContent);
+        copyBtn.textContent = "Copied";
+        setTimeout(() => copyBtn.textContent = "Copy", 1500);
+      } catch (_) {}
+    });
+    const vid = document.getElementById("demoVideo");
+    const muteBtn = document.getElementById("muteBtn");
+    muteBtn.addEventListener("click", () => {
+      vid.muted = !vid.muted;
+      muteBtn.textContent = vid.muted ? "Unmute SFX" : "Mute SFX";
+    });
+  </script>
+</body>
+</html>

@@ -4,6 +4,8 @@
 
 **Disappear from Zoom, Microsoft Teams, or Google Meet in a real 3D cloud of smoke — triggered by a ✌️ Peace Sign, 🙏 Namaste, or 👋 Wave Goodbye.**
 
+English · [简体中文](README_ZH.md)
+
 [![GitHub Stars](https://img.shields.io/github/stars/Virtualriotc/Vanish-cam?style=flat&color=2b7fff)](https://github.com/Virtualriotc/Vanish-cam/stargazers)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-macOS%2014%2B%20%7C%20Windows%20%7C%20Linux-1f2430)](README.md#quick-start)
@@ -145,6 +147,19 @@ uv run vanish-cam --video clip.mp4 --record-out out.mp4 --no-vcam \
 ## Using With Microsoft Teams Virtual Backgrounds
 
 Pick your virtual background **inside VanishCam** (`Virtual BG` → **Choose…** opens directly in Teams' saved backgrounds folder on macOS) and set **Teams → Video effects → None** so your 3D smoke cloud renders cleanly over your background without Teams clipping it.
+
+---
+
+## FAQ
+
+- **Does OBS Studio have to stay open during calls?**  
+  No. VanishCam only uses the system OBS Virtual Camera driver — open OBS once during setup, enable the macOS Camera Extension, and quit OBS (`Cmd+Q`).
+- **Why does 3D smoke use 0% GPU?**  
+  All three volumetric animations (`Smoke Poof`, `Soft Mist`, `Dust Devil`) are pre-raymarched offline from `scripts/bake_vfx.cpp` into compact RGBA sprite sheets and composited on CPU, so they never fight Zoom/Teams hardware video encoding.
+- **Does VanishCam access my microphone or send data to the cloud?**  
+  Never. Everything runs 100% locally, `NSMicrophoneUsageDescription` is intentionally absent (verified in tests), and all downloaded models are SHA-256 checked on startup.
+- **Will touching my face or talking with my hands trigger a vanish?**  
+  No. Dedicated pose/hand geometry guards reject chin rests, mouth covers, cheek touches, pointing, and normal talking gestures — and when turned off in the menu bar, VanishCam uses `0.0% CPU` and releases your webcam completely.
 
 ---
 

@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VanishCam — Disappear from Zoom, Teams &amp; Meet in 3D Smoke</title>
-  <meta name="description" content="Free MIT open-source offline virtual camera for macOS, Windows, and Linux. Flash a peace sign, namaste, or wave to vanish from video calls in 0% GPU 3D volumetric smoke." />
-  <meta property="og:title" content="VanishCam — Disappear from Zoom, Teams & Meet in 3D Smoke" />
-  <meta property="og:description" content="Flash a peace sign, namaste, or wave to vanish in 0% GPU 3D volumetric smoke. 100% offline, zero microphone access, MIT open source." />
+  <title>VanishCam — Disappear from Zoom, Teams &amp; Meet in a 3D Cloud of Smoke</title>
+  <meta name="description" content="Free MIT open-source offline virtual camera for macOS, Windows, and Linux. Flash a peace sign, namaste, or wave to vanish in 0% GPU 3D volumetric smoke — with an optional local Voice Studio." />
+  <meta property="og:title" content="VanishCam — Disappear from Zoom, Teams &amp; Meet in 3D Smoke" />
+  <meta property="og:description" content="Flash a peace sign, namaste, or wave to vanish from calls in 0% GPU 3D smoke (plus an optional local Voice Studio). 100% offline, MIT open source." />
   <meta property="og:image" content="https://raw.githubusercontent.com/Virtualriotc/Vanish-cam/main/assets/app_preview.jpg" />
   <meta property="og:type" content="website" />
   <style>
@@ -142,9 +142,9 @@
     </nav>
 
     <section class="hero">
-      <div class="pill">MIT Open Source · 100% Offline · 0% GPU · Zero Mic Access</div>
+      <div class="pill">MIT Open Source · 100% Offline · 0% GPU 3D Smoke · macOS, Windows &amp; Linux</div>
       <h1>Disappear from Zoom, Teams, or Meet in a 3D cloud of smoke.</h1>
-      <p class="sub">Flash a peace sign, namaste, or wave at your webcam. VanishCam engulfs you in pre-raymarched 3D smoke, leaves your empty chair or virtual background behind, and can leave the call for you.</p>
+      <p class="sub">Flash a peace sign, namaste, or wave to vanish in pre-raymarched 3D volumetric smoke and optionally leave the call automatically — with an optional offline Voice Studio built in.</p>
       <div class="cta-row">
         <a class="btn btn-primary" href="https://github.com/Virtualriotc/Vanish-cam" target="_blank" rel="noopener">★ Star free on GitHub</a>
         <a class="btn btn-ghost" href="#install">1-Command Install</a>
@@ -170,9 +170,14 @@
           <p>Smoke Poof, Soft Mist, and Dust Devil sprite sheets are raymarched offline from C++ and composited on CPU so they never fight Zoom or Teams video encoding.</p>
         </div>
         <div class="card">
-          <div class="metric">0.0% Idle CPU · Zero Mic</div>
+          <div class="metric">Optional Bonus · &lt;35ms DSP &amp; ONNX AI</div>
+          <h3>Built-In Voice Studio (Opt-In)</h3>
+          <p>8 instant zero-GPU voices (Podcast Pro, Cinema Narrator, Dark Helmet, Radio, Helium, Droid, God Voice), smoke poof SFX, and optional streaming MeanVC2-ONNX AI voice cloning via BlackHole 2ch (zero PyTorch).</p>
+        </div>
+        <div class="card">
+          <div class="metric">0.0% Idle CPU · Opt-In Mic</div>
           <h3>Private by Construction</h3>
-          <p>No microphone usage description in the app bundle (verified in CI), zero telemetry, SHA-256 pinned models, and optional Accessibility call-leave disabled by default.</p>
+          <p>100% offline with zero telemetry, SHA-256 pinned vision models, microphone strictly OFF until you enable Voice Studio, and private 0600 local voice clips.</p>
         </div>
       </div>
 
@@ -193,7 +198,7 @@ cd Vanish-cam
 ./scripts/install_mac.sh</pre>
           <button class="copy-btn" id="copyBtn" type="button">Copy</button>
         </div>
-        <p class="note" id="installNote">Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools, and OBS Studio installed once for its virtual camera driver (OBS stays closed during calls).</p>
+        <p class="note" id="installNote">Installs VanishCam + 3D Smoke + native menu bar app. Add --full to also install optional BlackHole 2ch virtual mic &amp; streaming AI voice models. Requires macOS 14+ and OBS Virtual Camera driver.</p>
       </div>
     </section>
 
@@ -208,11 +213,11 @@ cd Vanish-cam
     const snippets = {
       mac: {
         code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\n./scripts/install_mac.sh",
-        note: "Requires macOS 14+ (Apple Silicon), Xcode Command Line Tools, and OBS Studio installed once for its virtual camera driver (OBS stays closed during calls)."
+        note: "Installs VanishCam + 3D Smoke + native menu bar app. Add --full to also install optional BlackHole 2ch virtual mic & streaming AI voice models. Requires macOS 14+ and OBS Virtual Camera driver."
       },
       win: {
         code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\npowershell -ExecutionPolicy Bypass -File .\\scripts\\install_win.ps1",
-        note: "Auto-installs uv, downloads SHA-256 verified models, and creates console-free Desktop & Start Menu shortcuts. Uses OBS Virtual Camera driver."
+        note: "Auto-installs uv, downloads SHA-256 verified models, and creates Desktop & Start Menu shortcuts. Add -WithVoiceAI for 10s AI cloning; uses OBS Virtual Camera & VB-Cable."
       },
       linux: {
         code: "git clone https://github.com/Virtualriotc/Vanish-cam.git\ncd Vanish-cam\nuv sync && uv run vanish-cam-setup\nuv run vanish-cam --gui",

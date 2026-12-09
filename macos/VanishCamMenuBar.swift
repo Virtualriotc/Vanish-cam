@@ -83,6 +83,12 @@ final class BoundedLogger {
 
 // MARK: - Models & Observable UI Store
 
+struct CustomVoiceOption: Decodable, Identifiable, Hashable {
+    var id: String { slug }
+    let slug: String
+    let label: String
+}
+
 struct EngineStatus: Decodable {
     let type: String
     let state: String?
@@ -107,6 +113,23 @@ struct EngineStatus: Decodable {
     let namaste_source: String?
     let hands_count: Int?
     let fps: Double?
+    let voice_enabled: Bool?
+    let voice_starting: Bool?
+    let voice_ready: Bool?
+    let voice_preset: String?
+    let voice_poof_sfx: Bool?
+    let voice_monitor: Bool?
+    let voice_input_device: String?
+    let voice_output_device: String?
+    let voice_has_virtual_mic: Bool?
+    let voice_ai_available: Bool?
+    let voice_ai_loading: Bool?
+    let voice_testing: Bool?
+    let voice_recording: Bool?
+    let voice_error: String?
+    let voice_custom_clips: [CustomVoiceOption]?
+    let voice_inputs: [String]?
+    let voice_outputs: [String]?
     let message: String?
     let level: String?
 }
@@ -148,6 +171,24 @@ final class PanelViewModel: ObservableObject {
     @Published var cameras: [CameraOption] = []
     @Published var selectedCameraIndex: Int = 0
     @Published var captureQuitsAfter = false
+    @Published var obsInstalled = true
+    @Published var voiceEnabled = false
+    @Published var voiceStarting = false
+    @Published var voiceReady = false
+    @Published var voicePreset = "narrator"
+    @Published var voicePoofSfx = true
+    @Published var voiceMonitor = false
+    @Published var voiceInputDevice: String?
+    @Published var voiceOutputDevice: String?
+    @Published var voiceHasVirtualMic = false
+    @Published var voiceAiAvailable = false
+    @Published var voiceAiLoading = false
+    @Published var voiceTesting = false
+    @Published var voiceRecording = false
+    @Published var voiceError: String?
+    @Published var voiceCustomClips: [CustomVoiceOption] = []
+    @Published var voiceInputs: [String] = []
+    @Published var voiceOutputs: [String] = []
 
     var onTogglePower: (() -> Void)?
     var onCapture: (() -> Void)?
@@ -169,6 +210,19 @@ final class PanelViewModel: ObservableObject {
     var onOpenOBS: (() -> Void)?
     var onOpenLogs: (() -> Void)?
     var onDismissNotice: (() -> Void)?
+    var onToggleVoice: ((Bool) -> Void)?
+    var onSelectVoicePreset: ((String) -> Void)?
+    var onToggleVoicePoofSfx: ((Bool) -> Void)?
+    var onToggleVoiceMonitor: ((Bool) -> Void)?
+    var onSelectVoiceInput: ((String) -> Void)?
+    var onSelectVoiceOutput: ((String) -> Void)?
+    var onImportCustomVoice: (() -> Void)?
+    var onRecordCustomVoice: (() -> Void)?
+    var onDeleteCustomVoice: ((String) -> Void)?
+    var onTestVoice: (() -> Void)?
+    var onInstallBlackHole: (() -> Void)?
+    var onInstallVoiceAI: (() -> Void)?
+    var onCopyCommand: ((String, String) -> Void)?
 }
 
 // MARK: - Pure-SwiftUI Apple Control Center Switch
@@ -211,6 +265,38 @@ struct VanishCamPanelView: View {
     @ObservedObject var vm: PanelViewModel
     @State private var showSettings = false
     @State private var showTargetOverlay = false
+    @State private var showVoice = false
+
+    private static let studioVoicePresets: [(id: String, title: String)] = [
+        ("off", "Normal Mic"),
+        ("podcast", "Podcast Pro"),
+        ("narrator", "Cinema Narrator"),
+        ("dark_lord", "Dark Helmet"),
+        ("radio", "1940s Radio"),
+        ("helium", "Helium"),
+        ("droid", "Cyber Droid"),
+        ("god_voice", "God Voice"),
+    ]
+
+    private static let builtinAiVoices: [(slug: String, title: String)] = [
+        ("velvet_narrator", "Velvet Narrator"),
+        ("movie_trailer", "Movie Trailer"),
+        ("british_narrator", "British Narrator"),
+    ]
+
+    private var activeVoiceLabel: String {
+        let raw: String
+        if vm.voicePreset.hasPrefix("ai:") {
+            let slug = String(vm.voicePreset.dropFirst(3))
+            raw = Self.builtinAiVoices.first(where: { $0.slug == slug })?.title ?? slug
+        } else if vm.voicePreset.hasPrefix("custom:") {
+            let slug = String(vm.voicePreset.dropFirst(7))
+            raw = vm.voiceCustomClips.first(where: { $0.slug == slug })?.label ?? slug
+        } else {
+            raw = Self.studioVoicePresets.first(where: { $0.id == vm.voicePreset })?.title ?? "Voice"
+        }
+        return raw.count > 15 ? String(raw.prefix(14)) + "…" : raw
+    }
 
     private var canToggleVanish: Bool {
         vm.isRunning && vm.hasBackground && (vm.engineState == "LIVE" || vm.engineState == "VANISHED")
@@ -257,9 +343,20 @@ struct VanishCamPanelView: View {
     }
 
     private func cycleGestureMode() {
+        if !vm.gestureEnabled {
+            vm.onToggleGesture?(true)
+            return
+        }
         let order = ["namaste", "peace", "wave"]
         let idx = order.firstIndex(of: vm.gestureMode) ?? 0
         vm.onSelectGestureMode?(order[(idx + 1) % order.count])
+    }
+
+    private func closeVoiceOverlay() {
+        showVoice = false
+        if vm.voiceMonitor {
+            vm.onToggleVoiceMonitor?(false)
+        }
     }
 
     private var vanishTargetTitle: String {
@@ -380,6 +477,40 @@ struct VanishCamPanelView: View {
                         Spacer()
 
                         Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if showVoice {
+                                    closeVoiceOverlay()
+                                } else {
+                                    showVoice = true
+                                    showSettings = false
+                                    showTargetOverlay = false
+                                    if vm.showOnboarding { vm.onCompleteOnboarding?() }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(vm.voiceReady ? Color(red: 0.22, green: 0.85, blue: 0.48) : (vm.voiceEnabled ? Color.orange : Color.white.opacity(0.35)))
+                                    .frame(width: 6, height: 6)
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(vm.voiceEnabled ? activeVoiceLabel : "Voice")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white.opacity(showVoice || vm.voiceEnabled ? 0.96 : 0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                showVoice ? AnyShapeStyle(Color(red: 0.22, green: 0.54, blue: 0.98)) : AnyShapeStyle(.ultraThinMaterial),
+                                in: Capsule()
+                            )
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Voice Studio: studio character voices & 10s local AI voice cloning")
+
+                        Button {
                             cycleGestureMode()
                         } label: {
                             Text(vm.gestureEnabled ? gestureBadgeTitle : "Gesture Off")
@@ -397,8 +528,9 @@ struct VanishCamPanelView: View {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 showSettings.toggle()
                                 if showSettings {
+                                    if showVoice { closeVoiceOverlay() }
                                     showTargetOverlay = false
-                                    vm.showOnboarding = false
+                                    if vm.showOnboarding { vm.onCompleteOnboarding?() }
                                 }
                             }
                         } label: {
@@ -514,8 +646,14 @@ struct VanishCamPanelView: View {
                     .transition(.opacity)
                 }
 
+                // Frosted inline Voice Studio overlay inside the 16:9 stage (fixed height = zero Tahoe layout crash)
+                if showVoice {
+                    voiceOverlay
+                        .transition(.opacity)
+                }
+
                 // Contextual banner pinned inside top-bottom of the 16:9 stage (never resizes NSWindow!)
-                if let banner = activeBanner, !showSettings, !showTargetOverlay, !vm.showOnboarding {
+                if let banner = activeBanner, !showSettings, !showTargetOverlay, !showVoice, !vm.showOnboarding {
                     VStack {
                         Spacer()
                         HStack(spacing: 10) {
@@ -558,6 +696,9 @@ struct VanishCamPanelView: View {
                 if showTargetOverlay {
                     ZStack {
                         Color.black.opacity(0.76)
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.15)) { showTargetOverlay = false }
+                            }
                         VStack(spacing: 12) {
                             HStack {
                                 Text("What Teams Sees When You Vanish")
@@ -605,7 +746,7 @@ struct VanishCamPanelView: View {
                 }
 
                 // First-Run 3-Step Guided Onboarding (fixed inside 672x378 stage -> zero macOS 26 Tahoe layout crash!)
-                if vm.showOnboarding && !showSettings && !showTargetOverlay {
+                if vm.showOnboarding && !showSettings && !showTargetOverlay && !showVoice {
                     onboardingOverlay
                         .transition(.opacity)
                 }
@@ -623,7 +764,13 @@ struct VanishCamPanelView: View {
             HStack(spacing: 12) {
                 // Clickable live Vanish-Target Thumbnail
                 Button {
-                    withAnimation(.easeOut(duration: 0.15)) { showTargetOverlay.toggle() }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        showTargetOverlay.toggle()
+                        if showTargetOverlay {
+                            if showVoice { closeVoiceOverlay() }
+                            showSettings = false
+                        }
+                    }
                 } label: {
                     HStack(spacing: 9) {
                         ZStack {
@@ -803,10 +950,7 @@ struct VanishCamPanelView: View {
     private var activeBanner: BannerInfo? {
         // Prioritize actionable setup blockers over transient informational notices
         if vm.isRunning && vm.engineState != "STARTING" && !vm.vcamReady {
-            let obsInstalled = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.obsproject.obs-studio") != nil
-                || FileManager.default.fileExists(atPath: "/Applications/OBS.app")
-                || FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/OBS.app").path)
-            if obsInstalled {
+            if vm.obsInstalled {
                 if #available(macOS 15.0, *) {
                     return BannerInfo(
                         icon: "exclamationmark.triangle.fill",
@@ -1016,8 +1160,31 @@ struct VanishCamPanelView: View {
     private var onboardingOverlay: some View {
         if vm.onboardingStep == 2 {
             // Step 3: Bottom-pinned compact bar so live 16:9 video stays unobstructed!
-            VStack {
+            VStack(spacing: 6) {
                 Spacer()
+                if let msg = vm.noticeText, !msg.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 0.45, green: 0.75, blue: 1.0))
+                        Text(msg)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button { vm.onDismissNotice?() } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Color(red: 0.10, green: 0.11, blue: 0.14).opacity(0.95), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.blue.opacity(0.40), lineWidth: 0.8))
+                    .padding(.horizontal, 12)
+                }
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Step 3 of 3 · Try It Live")
@@ -1082,18 +1249,18 @@ struct VanishCamPanelView: View {
                     }
 
                     if vm.onboardingStep == 0 {
-                        // Step 1: Camera & Virtual Camera check
-                        VStack(spacing: 10) {
+                        // Step 1: Camera, Virtual Camera & Optional Virtual Mic check
+                        VStack(spacing: 7) {
                             HStack(spacing: 10) {
                                 Image(systemName: vm.isRunning ? "checkmark.circle.fill" : "video.fill")
-                                    .font(.system(size: 16))
+                                    .font(.system(size: 15))
                                     .foregroundStyle(vm.isRunning ? Color(red: 0.24, green: 0.85, blue: 0.50) : Color(red: 0.35, green: 0.68, blue: 1.0))
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 1.5) {
                                     Text("1. Camera Access")
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(.white)
-                                    Text(vm.isRunning ? "Camera is live and running 100% locally." : "Turn on your webcam locally (zero cloud or mic access).")
-                                        .font(.system(size: 11))
+                                    Text(vm.isRunning ? "Camera is live and running 100% locally." : "Runs 100% locally. Microphone stays off until you enable Voice.")
+                                        .font(.system(size: 10.5))
                                         .foregroundStyle(.white.opacity(0.68))
                                 }
                                 Spacer()
@@ -1103,21 +1270,22 @@ struct VanishCamPanelView: View {
                                         .controlSize(.small)
                                 }
                             }
-                            .padding(11)
-                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                             HStack(spacing: 10) {
                                 Image(systemName: vm.vcamReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                                    .font(.system(size: 16))
+                                    .font(.system(size: 15))
                                     .foregroundStyle(vm.vcamReady ? Color(red: 0.24, green: 0.85, blue: 0.50) : .orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("2. Virtual Camera (for Teams / Zoom / Meet)")
-                                        .font(.system(size: 12.5, weight: .semibold))
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text("2. Virtual Camera (Teams / Zoom / Meet)")
+                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(.white)
                                     Text(vm.vcamReady
                                          ? "Connected to \(vm.vcamDevice ?? "OBS Virtual Camera"). Select it in Teams/Zoom."
-                                         : "Enable OBS Virtual Camera once in Camera Extensions, then reopen Teams.")
-                                        .font(.system(size: 11))
+                                         : "Enable OBS Virtual Camera in Camera Extensions, then reopen Teams.")
+                                        .font(.system(size: 10.5))
                                         .foregroundStyle(.white.opacity(0.68))
                                 }
                                 Spacer()
@@ -1127,8 +1295,34 @@ struct VanishCamPanelView: View {
                                         .controlSize(.small)
                                 }
                             }
-                            .padding(11)
-                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                            HStack(spacing: 10) {
+                                Image(systemName: vm.voiceHasVirtualMic ? "checkmark.circle.fill" : "waveform.circle.fill")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(vm.voiceHasVirtualMic ? Color(red: 0.24, green: 0.85, blue: 0.50) : Color(red: 0.65, green: 0.52, blue: 1.0))
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text("3. Virtual Mic (Optional · Voice Studio)")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(vm.voiceHasVirtualMic
+                                         ? "BlackHole 2ch detected. Pick it as your Microphone in Teams/Zoom."
+                                         : "Install BlackHole 2ch once for live studio voices & 10s AI voice cloning.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                if !vm.voiceHasVirtualMic {
+                                    Button("Install") { vm.onInstallBlackHole?() }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8.5)
+                            .background(Color.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
 
                         HStack {
@@ -1212,12 +1406,364 @@ struct VanishCamPanelView: View {
                             .tint(Color(red: 0.22, green: 0.56, blue: 0.98))
                         }
                     }
+                    if let msg = vm.noticeText, !msg.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(red: 0.45, green: 0.75, blue: 1.0))
+                            Text(msg)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.90))
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button { vm.onDismissNotice?() } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.75))
+                    }
                 }
                 .padding(18)
                 .frame(width: 556)
                 .background(Color(red: 0.105, green: 0.11, blue: 0.135), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
             }
+        }
+    }
+
+    private var voiceOverlay: some View {
+        let cols = [GridItem(.adaptive(minimum: 122), spacing: 6)]
+        return ZStack {
+            Color.black.opacity(0.72)
+                .onTapGesture { withAnimation(.easeOut(duration: 0.15)) { closeVoiceOverlay() } }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(Color(red: 0.35, green: 0.68, blue: 1.0))
+                    Text("Voice Studio")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    if vm.voiceStarting {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("Starting…")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.24), in: Capsule())
+                    } else if vm.voiceAiLoading {
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("Warming AI Voice…")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.purple.opacity(0.24), in: Capsule())
+                    } else if vm.voiceReady {
+                        Text("Live · \(vm.voiceOutputDevice ?? "BlackHole 2ch")")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.35, green: 0.92, blue: 0.58))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                    } else if !vm.voiceHasVirtualMic {
+                        Button {
+                            vm.onInstallBlackHole?()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 10))
+                                Text("Install BlackHole 2ch")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.36))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Color.orange.opacity(0.18), in: Capsule())
+                            .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text("Off · Pick BlackHole 2ch in Teams/Zoom")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.58))
+                    }
+                    Spacer()
+                    AppleSwitch(isOn: vm.voiceEnabled, disabled: vm.voiceStarting) { vm.onToggleVoice?($0) }
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { closeVoiceOverlay() }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Instant Studio Character Voices (<25ms, 0% GPU)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Instant Studio Voices (<25ms · zero GPU)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.58))
+                    LazyVGrid(columns: cols, spacing: 6) {
+                        ForEach(Self.studioVoicePresets, id: \.id) { item in
+                            let selected = vm.voicePreset == item.id
+                            Button {
+                                vm.onSelectVoicePreset?(item.id)
+                            } label: {
+                                Text(item.title)
+                                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(selected ? .white : .white.opacity(0.82))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        selected ? Color(red: 0.22, green: 0.56, blue: 1.0) : Color.white.opacity(0.07),
+                                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                // Built-In CC0 Neural AI Voices + Local 10-second Voice Cloning
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Neural AI Voices (Built-In + 10s Local Clone)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.58))
+                        Spacer()
+                        Button {
+                            vm.onImportCustomVoice?()
+                        } label: {
+                            Label("Drop 10s Clip…", systemImage: "plus")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        Button {
+                            vm.onRecordCustomVoice?()
+                        } label: {
+                            Label(vm.voiceRecording ? "Recording…" : "Record 8s", systemImage: "mic.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(vm.voiceRecording || vm.voiceTesting)
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Self.builtinAiVoices, id: \.slug) { ai in
+                                let key = "ai:\(ai.slug)"
+                                let selected = vm.voicePreset == key
+                                Button {
+                                    vm.onSelectVoicePreset?(key)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(selected ? .white : Color(red: 0.72, green: 0.58, blue: 1.0))
+                                        Text(ai.title)
+                                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        selected ? Color(red: 0.56, green: 0.36, blue: 0.98) : Color.purple.opacity(0.14),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(
+                                            selected ? Color.clear : Color.purple.opacity(0.32),
+                                            lineWidth: 0.75
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            ForEach(vm.voiceCustomClips) { clip in
+                                let key = "custom:\(clip.slug)"
+                                let selected = vm.voicePreset == key
+                                HStack(spacing: 4) {
+                                    Button {
+                                        vm.onSelectVoicePreset?(key)
+                                    } label: {
+                                        Text(clip.label)
+                                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                            .foregroundStyle(.white)
+                                    }
+                                    .buttonStyle(.plain)
+                                    Button {
+                                        vm.onDeleteCustomVoice?(clip.slug)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.62))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    selected ? Color(red: 0.56, green: 0.36, blue: 0.98) : Color.white.opacity(0.08),
+                                    in: Capsule()
+                                )
+                            }
+                        }
+                    }
+
+                    if (vm.voicePreset.hasPrefix("ai:") || vm.voicePreset.hasPrefix("custom:")) && !vm.voiceAiAvailable {
+                        HStack(spacing: 8) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.orange)
+                            Text("Enable true 10s neural cloning once:")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.white.opacity(0.75))
+                            Button("Install AI Clone in Terminal") {
+                                vm.onInstallVoiceAI?()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                // Bottom Utility Row: Hear Myself (live!), Test 4s, Poof SFX, Mic & Output pickers
+                HStack(spacing: 6) {
+                    Button {
+                        vm.onToggleVoiceMonitor?(!vm.voiceMonitor)
+                    } label: {
+                        Label(vm.voiceMonitor ? "Hearing Live" : "Hear Myself", systemImage: "headphones")
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                vm.voiceMonitor ? Color(red: 0.16, green: 0.72, blue: 0.42) : Color(red: 0.22, green: 0.56, blue: 1.0),
+                                in: Capsule()
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.voiceTesting || vm.voiceRecording)
+                    .help("Listen to your converted voice live in real time (best with AirPods / headphones)")
+
+                    Button {
+                        vm.onTestVoice?()
+                    } label: {
+                        Label(vm.voiceTesting ? "Testing…" : "Test 4s", systemImage: "play.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.86))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.voiceTesting || vm.voiceRecording)
+
+                    Button {
+                        vm.onToggleVoicePoofSfx?(!vm.voicePoofSfx)
+                    } label: {
+                        Label("Poof SFX", systemImage: vm.voicePoofSfx ? "speaker.wave.2.fill" : "speaker.slash")
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
+                            .foregroundStyle(vm.voicePoofSfx ? .white : .white.opacity(0.55))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(vm.voicePoofSfx ? Color.white.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    if !vm.voiceInputs.isEmpty {
+                        Menu {
+                            Button("Auto (System Default)") { vm.onSelectVoiceInput?("") }
+                            Divider()
+                            ForEach(vm.voiceInputs, id: \.self) { name in
+                                Button(name) { vm.onSelectVoiceInput?(name) }
+                            }
+                        } label: {
+                            Label(vm.voiceInputDevice ?? "Auto Mic", systemImage: "mic")
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .frame(maxWidth: 112, alignment: .trailing)
+                    }
+                    if !vm.voiceOutputs.isEmpty {
+                        Menu {
+                            ForEach(vm.voiceOutputs, id: \.self) { name in
+                                Button(name) { vm.onSelectVoiceOutput?(name) }
+                            }
+                        } label: {
+                            Label(vm.voiceOutputDevice ?? vm.voiceOutputs[0], systemImage: "cable.connector")
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .frame(maxWidth: 112, alignment: .trailing)
+                    } else {
+                        Text(vm.voiceHasVirtualMic ? "BlackHole Ready" : "No Virtual Mic")
+                            .font(.system(size: 10.5))
+                            .lineLimit(1)
+                            .foregroundStyle(.white.opacity(0.45))
+                            .fixedSize()
+                    }
+                }
+
+                // Inline live feedback strip (visible during Test 4s, Record 8s, Copy command, errors)
+                if let msg = vm.noticeText ?? vm.voiceError, !msg.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 0.45, green: 0.75, blue: 1.0))
+                        Text(msg)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        if vm.noticeText != nil {
+                            Button { vm.onDismissNotice?() } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(.white.opacity(0.55))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.75))
+                }
+            }
+            .padding(16)
+            .frame(width: 616)
+            .background(Color(red: 0.105, green: 0.11, blue: 0.135), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
         }
     }
 
@@ -1742,6 +2288,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var noticeClearWorkItem: DispatchWorkItem?
     private var pendingCaptureAfterStart = false
     private var captureQuitsAfter = false
+    private var obsInstalled = true
+    private var voiceEnabled = false
+    private var voiceStarting = false
+    private var voiceReady = false
+    private var voicePreset = "narrator"
+    private var voicePoofSfx = true
+    private var voiceMonitor = false
+    private var voiceInputDevice: String?
+    private var voiceInputOverride: String?
+    private var voiceOutputDevice: String?
+    private var voiceHasVirtualMic = false
+    private var voiceAiAvailable = false
+    private var voiceAiLoading = false
+    private var voiceTesting = false
+    private var voiceRecording = false
+    private var voiceError: String?
+    private var voiceCustomClips: [CustomVoiceOption] = []
+    private var voiceInputs: [String] = []
+    private var voiceOutputs: [String] = []
+    private var pendingVoiceEnableAfterStart = false
+    private var pendingVoiceMonitorAfterStart = false
+    private var pendingVoiceTestAfterStart = false
+    private var pendingVoiceRecordLabelAfterStart: String?
 
     private var cameras: [CameraOption] = []
     private let panelVM = PanelViewModel()
@@ -1846,11 +2415,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let m = obj["bg_mode"] as? String { bgMode = m }
             if let e = obj["effect_style"] as? String { effectStyle = e }
+            if let ge = obj["gesture_enabled"] as? Bool { gestureEnabled = ge }
             if let g = obj["gesture_mode"] as? String, ["namaste", "peace", "wave"].contains(g) { gestureMode = g }
+            if let rg = obj["reappear_gesture"] as? Bool { reappearGestureEnabled = rg }
             if let ob = obj["onboarding_done"] as? Bool { onboardingDone = ob }
             if let lc = obj["leave_call_after_vanish"] as? Bool { leaveCallAfterVanish = lc }
             if let l = obj["virtual_bg_label"] as? String { virtualBgLabel = l }
+            if let vp = obj["voice_preset"] as? String, !vp.isEmpty { voicePreset = vp }
+            if let ps = obj["voice_poof_sfx"] as? Bool { voicePoofSfx = ps }
+            if let vi = obj["voice_input_device"] as? String, !vi.isEmpty {
+                voiceInputDevice = vi
+                voiceInputOverride = vi
+            }
+            if let vo = obj["voice_output_device"] as? String, !vo.isEmpty { voiceOutputDevice = vo }
         }
+        reloadIdleCustomVoiceClips()
+        detectIdleVoiceCapabilities()
         panelVM.showOnboarding = !onboardingDone
         panelVM.onboardingStep = 0
         hasRoomBackground = FileManager.default.fileExists(atPath: appSupportDir.appendingPathComponent("background.jpg").path)
@@ -1859,19 +2439,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func reloadTargetThumbnail() {
-        // Prefer live engine-rendered target_thumb.jpg; fall back to persisted files when idle
+        // Use live engine-rendered target_thumb.jpg ONLY while running; when idle, read persisted sources directly
+        // so switching backgrounds/modes while off never shows a stale cached thumbnail from a prior session.
         let candidates: [URL]
         if isRunning {
             candidates = [targetThumbURL]
         } else if bgMode == "virtual" {
-            var list = [targetThumbURL, appSupportDir.appendingPathComponent("virtual_bg.jpg")]
+            var list = [appSupportDir.appendingPathComponent("virtual_bg.jpg")]
             if let root = projectRoot {
+                let presetFile: String
+                switch virtualBgLabel {
+                case "Modern Office": presetFile = "bg_modern_office.jpg"
+                case "Minimal Studio": presetFile = "bg_minimal_studio.jpg"
+                default: presetFile = "bg_mountains.jpg"
+                }
+                list.append(URL(fileURLWithPath: "\(root)/assets/\(presetFile)"))
                 list.append(URL(fileURLWithPath: "\(root)/assets/bg_mountains.jpg"))
-                list.append(URL(fileURLWithPath: "\(root)/assets/bg_modern_office.jpg"))
             }
             candidates = list
         } else {
-            candidates = [targetThumbURL, appSupportDir.appendingPathComponent("background.jpg")]
+            candidates = [appSupportDir.appendingPathComponent("background.jpg")]
         }
 
         for url in candidates {
@@ -1895,7 +2482,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.onToggleGesture = { [weak self] enabled in
             guard let self = self else { return }
             self.gestureEnabled = enabled
-            self.sendCommand(["cmd": "set_gesture", "enabled": enabled])
+            if self.isRunning {
+                self.sendCommand(["cmd": "set_gesture", "enabled": enabled])
+            } else {
+                self.persistIdleConfig()
+            }
             self.refreshUI()
         }
         panelVM.onSelectGestureMode = { [weak self] mode in self?.setGestureMode(mode) }
@@ -1911,7 +2502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.onToggleReappearGesture = { [weak self] enabled in
             guard let self = self else { return }
             self.reappearGestureEnabled = enabled
-            self.sendCommand(["cmd": "set_reappear_gesture", "enabled": enabled])
+            if self.isRunning {
+                self.sendCommand(["cmd": "set_reappear_gesture", "enabled": enabled])
+            } else {
+                self.persistIdleConfig()
+            }
             self.refreshUI()
         }
         panelVM.onSelectCamera = { [weak self] idx in
@@ -1930,6 +2525,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.onOpenLogs = { [weak self] in self?.openLogsFolder() }
         panelVM.onDismissNotice = { [weak self] in
             self?.noticeText = nil
+            self?.refreshUI()
+        }
+        panelVM.onToggleVoice = { [weak self] enabled in self?.setVoiceEnabled(enabled) }
+        panelVM.onSelectVoicePreset = { [weak self] preset in self?.setVoicePreset(preset) }
+        panelVM.onToggleVoicePoofSfx = { [weak self] enabled in self?.setVoicePoofSfx(enabled) }
+        panelVM.onToggleVoiceMonitor = { [weak self] enabled in self?.setVoiceMonitor(enabled) }
+        panelVM.onSelectVoiceInput = { [weak self] name in self?.setVoiceInput(name) }
+        panelVM.onSelectVoiceOutput = { [weak self] name in self?.setVoiceOutput(name) }
+        panelVM.onImportCustomVoice = { [weak self] in self?.chooseCustomVoiceFile() }
+        panelVM.onRecordCustomVoice = { [weak self] in self?.promptRecordCustomVoice() }
+        panelVM.onDeleteCustomVoice = { [weak self] slug in self?.deleteCustomVoice(slug) }
+        panelVM.onTestVoice = { [weak self] in self?.testVoice() }
+        panelVM.onInstallBlackHole = { [weak self] in self?.installBlackHole() }
+        panelVM.onInstallVoiceAI = { [weak self] in self?.installVoiceAI() }
+        panelVM.onCopyCommand = { [weak self] cmd, msg in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cmd, forType: .string)
+            self?.showNotice(msg, autoClearSeconds: 6.0)
             self?.refreshUI()
         }
     }
@@ -1959,6 +2572,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: AVCaptureDevice.wasDisconnectedNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        DispatchQueue.main.async { [weak self] in
+            self?.detectIdleVoiceCapabilities()
+        }
     }
 
     @objc private func handleReopenSignal() {
@@ -2002,50 +2627,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func detectCameras() {
-        // Match OpenCV CAP_AVFOUNDATION's openable devices (exclude Desk View which OpenCV rejects)
-        let discoveryTypes: [AVCaptureDevice.DeviceType] = [
-            .builtInWideAngleCamera,
-            .external,
-            .continuityCamera,
-        ]
-        let videoDevices = AVCaptureDevice.DiscoverySession(
-            deviceTypes: discoveryTypes,
-            mediaType: .video,
-            position: .unspecified
-        ).devices
-        let muxedDevices = AVCaptureDevice.DiscoverySession(
-            deviceTypes: discoveryTypes,
-            mediaType: .muxed,
-            position: .unspecified
-        ).devices
+        let savedID = selectedCameraUniqueID
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Run AVFoundation camera discovery off main thread (Continuity Camera scan can take 3-5s!)
+            let discoveryTypes: [AVCaptureDevice.DeviceType] = [
+                .builtInWideAngleCamera,
+                .external,
+                .continuityCamera,
+            ]
+            let videoDevices = AVCaptureDevice.DiscoverySession(
+                deviceTypes: discoveryTypes,
+                mediaType: .video,
+                position: .unspecified
+            ).devices
+            let muxedDevices = AVCaptureDevice.DiscoverySession(
+                deviceTypes: discoveryTypes,
+                mediaType: .muxed,
+                position: .unspecified
+            ).devices
 
-        var byID: [String: AVCaptureDevice] = [:]
-        for dev in videoDevices + muxedDevices {
-            byID[dev.uniqueID] = dev
-        }
-        let ordered = byID.values.sorted {
-            $0.uniqueID.compare($1.uniqueID) == .orderedAscending
-        }
-
-        var list: [CameraOption] = []
-        for (idx, device) in ordered.enumerated() {
-            let name = device.localizedName
-            if name.localizedCaseInsensitiveContains("OBS Virtual Camera") {
-                continue
+            var byID: [String: AVCaptureDevice] = [:]
+            for dev in videoDevices + muxedDevices {
+                byID[dev.uniqueID] = dev
             }
-            list.append(CameraOption(index: idx, uniqueID: device.uniqueID, name: name))
-        }
-        if list.isEmpty {
-            list.append(CameraOption(index: 0, uniqueID: "default", name: "Default Camera (0)"))
-        }
-        cameras = list
+            let ordered = byID.values.sorted {
+                $0.uniqueID.compare($1.uniqueID) == .orderedAscending
+            }
 
-        if let savedID = selectedCameraUniqueID,
-           let matched = list.first(where: { $0.uniqueID == savedID }) {
-            selectedCameraIndex = matched.index
-        } else {
-            selectedCameraIndex = list[0].index
-            selectedCameraUniqueID = list[0].uniqueID
+            var list: [CameraOption] = []
+            for (idx, device) in ordered.enumerated() {
+                let name = device.localizedName
+                if name.localizedCaseInsensitiveContains("OBS Virtual Camera") {
+                    continue
+                }
+                list.append(CameraOption(index: idx, uniqueID: device.uniqueID, name: name))
+            }
+            if list.isEmpty {
+                list.append(CameraOption(index: 0, uniqueID: "default", name: "Default Camera (0)"))
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.cameras = list
+                if let sid = savedID, let matched = list.first(where: { $0.uniqueID == sid }) {
+                    self.selectedCameraIndex = matched.index
+                } else {
+                    self.selectedCameraIndex = list[0].index
+                    self.selectedCameraUniqueID = list[0].uniqueID
+                }
+                self.refreshUI()
+            }
         }
     }
 
@@ -2175,6 +2805,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         leaveItem.state = leaveCallAfterVanish ? .on : .off
         menu.addItem(leaveItem)
 
+        // Voice Studio submenu
+        let voiceRoot = NSMenuItem(title: "Voice Studio", action: nil, keyEquivalent: "")
+        let voiceMenu = NSMenu()
+        let voiceToggle = NSMenuItem(title: voiceEnabled ? "Disable Voice Changer" : "Enable Voice Changer", action: #selector(menuToggleVoice), keyEquivalent: "")
+        voiceToggle.target = self
+        voiceToggle.state = voiceEnabled ? .on : .off
+        voiceToggle.isEnabled = !voiceStarting
+        voiceMenu.addItem(voiceToggle)
+        let monitorToggle = NSMenuItem(title: voiceMonitor ? "Stop Hear Myself (Live)" : "Hear Myself (Live)", action: #selector(menuToggleVoiceMonitor), keyEquivalent: "")
+        monitorToggle.target = self
+        monitorToggle.state = voiceMonitor ? .on : .off
+        voiceMenu.addItem(monitorToggle)
+        voiceMenu.addItem(NSMenuItem.separator())
+        for (title, id) in [("Normal Mic", "off"), ("Podcast Pro", "podcast"), ("Cinema Narrator", "narrator"), ("Dark Helmet", "dark_lord"), ("1940s Radio", "radio"), ("Helium", "helium"), ("Cyber Droid", "droid"), ("God Voice", "god_voice")] {
+            let item = NSMenuItem(title: title, action: #selector(menuSelectVoicePreset(_:)), keyEquivalent: "")
+            item.representedObject = id
+            item.target = self
+            item.state = (voicePreset == id) ? .on : .off
+            voiceMenu.addItem(item)
+        }
+        voiceMenu.addItem(NSMenuItem.separator())
+        for (title, id) in [("✨ Velvet Narrator (AI)", "ai:velvet_narrator"), ("✨ Movie Trailer (AI)", "ai:movie_trailer"), ("✨ British Narrator (AI)", "ai:british_narrator")] {
+            let item = NSMenuItem(title: title, action: #selector(menuSelectVoicePreset(_:)), keyEquivalent: "")
+            item.representedObject = id
+            item.target = self
+            item.state = (voicePreset == id) ? .on : .off
+            voiceMenu.addItem(item)
+        }
+        if !voiceCustomClips.isEmpty {
+            voiceMenu.addItem(NSMenuItem.separator())
+            for clip in voiceCustomClips {
+                let id = "custom:\(clip.slug)"
+                let item = NSMenuItem(title: "AI: \(clip.label)", action: #selector(menuSelectVoicePreset(_:)), keyEquivalent: "")
+                item.representedObject = id
+                item.target = self
+                item.state = (voicePreset == id) ? .on : .off
+                voiceMenu.addItem(item)
+            }
+        }
+        voiceRoot.submenu = voiceMenu
+        menu.addItem(voiceRoot)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "Quit VanishCam", action: #selector(quitApp), keyEquivalent: "q")
@@ -2207,6 +2879,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func menuSelectGestureMode(_ sender: NSMenuItem) {
         if let mode = sender.representedObject as? String {
             gestureEnabled = true
+            if isRunning {
+                sendCommand(["cmd": "set_gesture", "enabled": true])
+            }
             setGestureMode(mode)
         }
     }
@@ -2217,8 +2892,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuToggleGesture() {
         gestureEnabled.toggle()
-        sendCommand(["cmd": "set_gesture", "enabled": gestureEnabled])
+        if isRunning {
+            sendCommand(["cmd": "set_gesture", "enabled": gestureEnabled])
+        } else {
+            persistIdleConfig()
+        }
         refreshUI()
+    }
+
+    @objc private func menuToggleVoice() {
+        setVoiceEnabled(!voiceEnabled)
+    }
+
+    @objc private func menuToggleVoiceMonitor() {
+        setVoiceMonitor(!voiceMonitor)
+    }
+
+    @objc private func menuSelectVoicePreset(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? String {
+            setVoicePreset(id)
+        }
     }
 
     private func setMenuIcon(symbolName: String, title: String = "") {
@@ -2241,6 +2934,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ctrl.onCloseWindow = { [weak self] in
             guard let self = self else { return }
             self.isPanelOpen = false
+            if self.voiceMonitor {
+                self.setVoiceMonitor(false)
+            }
             self.sendCommand(["cmd": "set_preview", "enabled": false])
             self.deleteResidualPreview()
             DispatchQueue.main.async { self.refreshUI() }
@@ -2298,6 +2994,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.cameras = cameras
         panelVM.selectedCameraIndex = selectedCameraIndex
         panelVM.captureQuitsAfter = captureQuitsAfter
+        panelVM.obsInstalled = obsInstalled
+        panelVM.voiceEnabled = voiceEnabled
+        panelVM.voiceStarting = voiceStarting
+        panelVM.voiceReady = voiceReady
+        panelVM.voicePreset = voicePreset
+        panelVM.voicePoofSfx = voicePoofSfx
+        panelVM.voiceMonitor = voiceMonitor
+        panelVM.voiceInputDevice = voiceInputDevice
+        panelVM.voiceOutputDevice = voiceOutputDevice
+        panelVM.voiceHasVirtualMic = voiceHasVirtualMic
+        panelVM.voiceAiAvailable = voiceAiAvailable
+        panelVM.voiceAiLoading = voiceAiLoading
+        panelVM.voiceTesting = voiceTesting
+        panelVM.voiceRecording = voiceRecording
+        panelVM.voiceError = voiceError
+        panelVM.voiceCustomClips = voiceCustomClips
+        panelVM.voiceInputs = voiceInputs
+        panelVM.voiceOutputs = voiceOutputs
         panelController?.syncPollingState()
     }
 
@@ -2364,6 +3078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isRunning {
             sendCommand(["cmd": "set_bg_mode", "mode": mode])
         } else {
+            try? FileManager.default.removeItem(at: targetThumbURL)
             hasBackground = (mode == "virtual") || hasRoomBackground
             persistIdleConfig()
             reloadTargetThumbnail()
@@ -2388,6 +3103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isRunning {
             sendCommand(["cmd": "set_virtual_preset", "preset": preset])
         } else if let root = projectRoot {
+            try? FileManager.default.removeItem(at: targetThumbURL)
             let src = URL(fileURLWithPath: "\(root)/assets/\(file)")
             let dst = appSupportDir.appendingPathComponent("virtual_bg.jpg")
             try? FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -2462,6 +3178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         virtualBgLabel = cleanLabel.isEmpty ? "Custom Background" : cleanLabel
         hasBackground = true
         panelVM.targetThumbnail = nsImage
+        if !isRunning { try? FileManager.default.removeItem(at: targetThumbURL) }
         persistIdleConfig()
 
         if isRunning {
@@ -2481,12 +3198,399 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         merged["bg_mode"] = bgMode
         merged["effect_style"] = effectStyle
         merged["virtual_bg_label"] = virtualBgLabel
+        merged["gesture_enabled"] = gestureEnabled
         merged["gesture_mode"] = gestureMode
+        merged["reappear_gesture"] = reappearGestureEnabled
         merged["onboarding_done"] = onboardingDone
         merged["leave_call_after_vanish"] = leaveCallAfterVanish
+        merged["voice_preset"] = voicePreset
+        merged["voice_poof_sfx"] = voicePoofSfx
+        if let vi = voiceInputOverride {
+            merged["voice_input_device"] = vi
+        } else {
+            merged.removeValue(forKey: "voice_input_device")
+        }
+        if let vo = voiceOutputDevice { merged["voice_output_device"] = vo }
         if let data = try? JSONSerialization.data(withJSONObject: merged) {
             try? data.write(to: cfgURL, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+        }
+    }
+
+    private func detectIdleVoiceCapabilities() {
+        let root = projectRoot
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let obsFound = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.obsproject.obs-studio") != nil
+                || FileManager.default.fileExists(atPath: "/Applications/OBS.app")
+                || FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/OBS.app").path)
+            let vmicHints = ["blackhole", "vbcable", "vb-cable", "soundflower", "loopback"]
+            let avoidInputHints = vmicHints + ["parrotaudio", "microsoft teams audio", "zoomaudiodevice", "voicemeeter", "virtual audio"]
+            let audioDevices = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.microphone, .external],
+                mediaType: .audio,
+                position: .unspecified
+            ).devices
+            var idleInputs: [String] = []
+            var idleOutputs: [String] = []
+            for dev in audioDevices {
+                let name = dev.localizedName
+                let low = name.lowercased()
+                if vmicHints.contains(where: { low.contains($0) }) {
+                    if !idleOutputs.contains(name) { idleOutputs.append(name) }
+                } else if !avoidInputHints.contains(where: { low.contains($0) }) {
+                    if !idleInputs.contains(name) { idleInputs.append(name) }
+                }
+            }
+            let hasVmic = !idleOutputs.isEmpty
+            var hasAI = false
+            if let root = root {
+                let libDir = URL(fileURLWithPath: "\(root)/.venv/lib")
+                if let pyDirs = try? FileManager.default.contentsOfDirectory(at: libDir, includingPropertiesForKeys: nil) {
+                    hasAI = pyDirs.contains { dir in
+                        FileManager.default.fileExists(atPath: dir.appendingPathComponent("site-packages/onnxruntime").path)
+                    }
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.obsInstalled = obsFound
+                if !self.isRunning {
+                    self.voiceHasVirtualMic = hasVmic
+                    self.voiceAiAvailable = hasAI
+                    self.voiceInputs = Array(idleInputs.prefix(8))
+                    self.voiceOutputs = Array(idleOutputs.prefix(8))
+                }
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func runInTerminal(_ shellCommand: String) -> Bool {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(shellCommand, forType: .string)
+        let cacheDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Caches/VanishCam", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let scriptURL = cacheDir.appendingPathComponent("vanish_setup.command")
+            let body = "#!/bin/bash\n\(shellCommand)\nrm -f \"$0\"\n"
+            try body.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            return NSWorkspace.shared.open(scriptURL)
+        } catch {
+            BoundedLogger.shared.log("WARN", "Failed to launch Terminal command file: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private func installBlackHole() {
+        let bhDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
+        if bhDriverInstalled {
+            let cmd = "sudo killall -9 coreaudiod && echo '\\n✅ CoreAudio reloaded — BlackHole 2ch is now live! Reopen Teams/Zoom and pick BlackHole 2ch as your Microphone.'"
+            if runInTerminal(cmd) {
+                showNotice("BlackHole is installed on disk — enter password in Terminal to reload CoreAudio once.", autoClearSeconds: 8.0)
+            } else {
+                showNotice("Copied 'sudo killall -9 coreaudiod' — run once in Terminal to activate BlackHole 2ch.", autoClearSeconds: 8.0)
+            }
+            refreshUI()
+            return
+        }
+        let brewPath = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        if brewPath != nil {
+            let cmd = "brew install blackhole-2ch && sudo killall -9 coreaudiod && echo '\\n✅ BlackHole 2ch installed & live! Return to VanishCam and select BlackHole 2ch as your Microphone in Teams/Zoom.'"
+            if runInTerminal(cmd) {
+                showNotice("Opened Terminal to install & activate BlackHole 2ch (enter Mac password once, then reopen Teams/Zoom).", autoClearSeconds: 8.0)
+            } else {
+                showNotice("Copied 'brew install blackhole-2ch && sudo killall -9 coreaudiod' — paste in Terminal once.", autoClearSeconds: 8.0)
+            }
+        } else if let url = URL(string: "https://existential.audio/blackhole/") {
+            NSWorkspace.shared.open(url)
+            showNotice("Opened BlackHole 2ch installer page — install the 2ch .pkg once, then reopen VanishCam & Teams.", autoClearSeconds: 8.0)
+        }
+        refreshUI()
+    }
+
+    private func installVoiceAI() {
+        let root = projectRoot ?? "~/Vanish-cam"
+        let sqRoot = root.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = "cd '\(sqRoot)' && uv sync && uv run vanish-cam-setup --voice-models --speaker-encoder && echo '\\n✅ Live 200ms AI Voice models ready! Return to VanishCam.'"
+        if runInTerminal(cmd) {
+            showNotice("Opened Terminal to download streaming AI voice models (~98 MB core). Ready in seconds!", autoClearSeconds: 8.0)
+        } else {
+            showNotice("Copied AI Voice setup command — paste in Terminal once.", autoClearSeconds: 8.0)
+        }
+        refreshUI()
+    }
+
+    private func reloadIdleCustomVoiceClips() {
+        let dir = appSupportDir.appendingPathComponent("voices", isDirectory: true)
+        guard let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        voiceCustomClips = urls
+            .filter { $0.pathExtension.lowercased() == "wav" && !$0.lastPathComponent.hasPrefix(".") }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .map { u in
+                let slug = u.deletingPathExtension().lastPathComponent
+                let label = slug.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ").capitalized
+                return CustomVoiceOption(slug: slug, label: String(label.prefix(28)))
+            }
+    }
+
+    private func ensureMicPermission(_ onGranted: @escaping () -> Void) {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            onGranted()
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        onGranted()
+                    } else {
+                        self?.showNotice("Microphone access denied — enable VanishCam in Privacy & Security → Microphone.", autoClearSeconds: 6.0)
+                        self?.refreshUI()
+                    }
+                }
+            }
+        default:
+            showNotice("Microphone access denied — enable VanishCam in Privacy & Security → Microphone.", autoClearSeconds: 6.0)
+            refreshUI()
+        }
+    }
+
+    private func setVoiceEnabled(_ enabled: Bool) {
+        if !enabled {
+            voiceEnabled = false
+            voiceStarting = false
+            voiceReady = false
+            voiceMonitor = false
+            pendingVoiceEnableAfterStart = false
+            pendingVoiceMonitorAfterStart = false
+            sendCommand(["cmd": "set_voice_monitor", "enabled": false])
+            sendCommand(["cmd": "set_voice_enabled", "enabled": false])
+            refreshUI()
+            return
+        }
+        if voiceStarting { return }
+        ensureMicPermission { [weak self] in
+            guard let self = self else { return }
+            self.voiceStarting = true
+            if self.isRunning {
+                self.sendCommand(["cmd": "set_voice_enabled", "enabled": true])
+            } else {
+                self.pendingVoiceEnableAfterStart = true
+                self.startEngineWithPermissionCheck()
+            }
+            self.refreshUI()
+        }
+    }
+
+    private func setVoicePreset(_ preset: String) {
+        voicePreset = preset
+        if isRunning {
+            sendCommand(["cmd": "set_voice_preset", "preset": preset])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func setVoicePoofSfx(_ enabled: Bool) {
+        voicePoofSfx = enabled
+        if isRunning {
+            sendCommand(["cmd": "set_voice_poof_sfx", "enabled": enabled])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func setVoiceMonitor(_ enabled: Bool) {
+        if !enabled {
+            voiceMonitor = false
+            pendingVoiceMonitorAfterStart = false
+            sendCommand(["cmd": "set_voice_monitor", "enabled": false])
+            refreshUI()
+            return
+        }
+        ensureMicPermission { [weak self] in
+            guard let self = self else { return }
+            self.voiceMonitor = true
+            if self.isRunning {
+                self.sendCommand(["cmd": "set_voice_monitor", "enabled": true])
+            } else {
+                self.pendingVoiceMonitorAfterStart = true
+                self.startEngineWithPermissionCheck()
+            }
+            self.refreshUI()
+        }
+    }
+
+    private func setVoiceInput(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        voiceInputOverride = trimmed.isEmpty ? nil : trimmed
+        voiceInputDevice = voiceInputOverride
+        if isRunning {
+            sendCommand(["cmd": "set_voice_input", "name": trimmed])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func setVoiceOutput(_ name: String) {
+        voiceOutputDevice = name
+        if isRunning {
+            sendCommand(["cmd": "set_voice_output", "name": name])
+        } else {
+            persistIdleConfig()
+        }
+        refreshUI()
+    }
+
+    private func testVoice() {
+        if voiceTesting || voiceRecording || pendingVoiceTestAfterStart || pendingVoiceRecordLabelAfterStart != nil {
+            return
+        }
+        ensureMicPermission { [weak self] in
+            guard let self = self else { return }
+            if self.isRunning {
+                self.sendCommand(["cmd": "test_voice"])
+            } else {
+                self.pendingVoiceTestAfterStart = true
+                self.showNotice("Starting camera for 4s voice test…", autoClearSeconds: 6.0)
+                self.startEngineWithPermissionCheck()
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func chooseCustomVoiceFile() {
+        NSApp.unhide(nil)
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
+        let picker = NSOpenPanel()
+        picker.title = "Drop a 5–15 Second Voice Clip"
+        picker.message = "Pick any local .wav, .mp3, or .m4a clip of someone speaking clearly. Stored privately on this Mac."
+        picker.allowsMultipleSelection = false
+        picker.canChooseDirectories = false
+        picker.allowedContentTypes = [.audio]
+        let prevLevel = panelController?.window?.level
+        panelController?.window?.level = .normal
+        let resp = picker.runModal()
+        if let lvl = prevLevel { panelController?.window?.level = lvl }
+        guard resp == .OK, let url = picker.url else { return }
+        let label = String(url.deletingPathExtension().lastPathComponent.prefix(28))
+
+        if isRunning {
+            sendCommand(["cmd": "add_custom_voice", "path": url.path, "label": label])
+            return
+        }
+        // Idle import: run off main thread so UI never stalls; normalize via ffmpeg when available
+        let voicesDir = appSupportDir.appendingPathComponent("voices", isDirectory: true)
+        let slug = label.lowercased().replacingOccurrences(of: "[^a-z0-9_-]+", with: "_", options: .regularExpression).trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+        let safeSlug = slug.isEmpty ? "custom_voice" : String(slug.prefix(36))
+        let dst = voicesDir.appendingPathComponent("\(safeSlug).wav")
+        let spkCache = voicesDir.appendingPathComponent("\(safeSlug).spk.npy")
+        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"].first { FileManager.default.isExecutableFile(atPath: $0) }
+        let isWav = url.pathExtension.lowercased() == "wav"
+        guard ffmpeg != nil || isWav else {
+            showNotice("Turn On VanishCam or install ffmpeg to import .mp3/.m4a clips.", autoClearSeconds: 5.0)
+            refreshUI()
+            return
+        }
+        showNotice("Importing '\(label)'…", autoClearSeconds: 6.0)
+        refreshUI()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            var importError: String? = nil
+            do {
+                try fm.createDirectory(at: voicesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try? fm.removeItem(at: spkCache)
+                let sameFile = url.standardizedFileURL == dst.standardizedFileURL
+                if let ff = ffmpeg, !sameFile {
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: ff)
+                    p.arguments = ["-y", "-v", "error", "-i", url.path, "-t", "15", "-ac", "1", "-ar", "24000", dst.path]
+                    try p.run()
+                    p.waitUntilExit()
+                    if p.terminationStatus != 0 {
+                        importError = "Could not decode audio clip — try a .wav or .mp3 file."
+                    }
+                } else if !sameFile {
+                    if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+                    try fm.copyItem(at: url, to: dst)
+                }
+                if importError == nil {
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+                }
+            } catch {
+                importError = "Could not import audio clip: \(error.localizedDescription)"
+            }
+            DispatchQueue.main.async {
+                if let err = importError {
+                    self.showNotice(err, autoClearSeconds: 5.0)
+                } else {
+                    self.voicePreset = "custom:\(safeSlug)"
+                    self.reloadIdleCustomVoiceClips()
+                    self.persistIdleConfig()
+                    self.showNotice("Added custom voice: \(label)", autoClearSeconds: 4.0)
+                }
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func promptRecordCustomVoice() {
+        if voiceRecording || voiceTesting || pendingVoiceRecordLabelAfterStart != nil || pendingVoiceTestAfterStart {
+            return
+        }
+        ensureMicPermission { [weak self] in
+            guard let self = self else { return }
+            NSApp.unhide(nil)
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.messageText = "Record 8-Second Voice Sample"
+            alert.informativeText = "Give this voice a name (e.g., Colleague, Narrator). Recording starts immediately for 8 seconds."
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.stringValue = "Custom Voice \(self.voiceCustomClips.count + 1)"
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Record 8s")
+            alert.addButton(withTitle: "Cancel")
+            let prevLevel = self.panelController?.window?.level
+            self.panelController?.window?.level = .normal
+            let resp = alert.runModal()
+            if let lvl = prevLevel { self.panelController?.window?.level = lvl }
+            guard resp == .alertFirstButtonReturn else { return }
+            let clean = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = clean.isEmpty ? "Custom Voice" : String(clean.prefix(28))
+            if self.isRunning {
+                self.sendCommand(["cmd": "record_custom_voice", "label": label, "seconds": 8.0])
+            } else {
+                self.pendingVoiceRecordLabelAfterStart = label
+                self.showNotice("Starting camera to record 8s voice sample…", autoClearSeconds: 6.0)
+                self.startEngineWithPermissionCheck()
+                self.refreshUI()
+            }
+        }
+    }
+
+    private func deleteCustomVoice(_ slug: String) {
+        if isRunning {
+            sendCommand(["cmd": "delete_custom_voice", "slug": slug])
+        } else {
+            let file = appSupportDir.appendingPathComponent("voices/\(slug).wav")
+            let spk = appSupportDir.appendingPathComponent("voices/\(slug).spk.npy")
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: spk)
+            if voicePreset == "custom:\(slug)" {
+                voicePreset = "narrator"
+                persistIdleConfig()
+            }
+            reloadIdleCustomVoiceClips()
+            refreshUI()
         }
     }
 
@@ -2528,6 +3632,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let panel = ensurePanelController()
         isPanelOpen = true
         reloadTargetThumbnail()
+        if !isRunning { detectIdleVoiceCapabilities() }
         refreshUI()
         panel.show(recenterOnActiveScreen: true)
         if isRunning {
@@ -2543,6 +3648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             isPanelOpen = false
+            if voiceMonitor { setVoiceMonitor(false) }
             panelController?.hide()
             sendCommand(["cmd": "set_preview", "enabled": false])
             deleteResidualPreview()
@@ -2630,6 +3736,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return isRegular && isExec && targetOwnerOK && notWorldWritable
     }
 
+    private func clearPendingStartActions() {
+        pendingCaptureAfterStart = false
+        pendingVoiceEnableAfterStart = false
+        pendingVoiceMonitorAfterStart = false
+        pendingVoiceTestAfterStart = false
+        pendingVoiceRecordLabelAfterStart = nil
+        voiceMonitor = false
+        voiceStarting = false
+    }
+
     private func startEngineWithPermissionCheck() {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
@@ -2641,7 +3757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if granted {
                         self.startEngine()
                     } else {
-                        self.pendingCaptureAfterStart = false
+                        self.clearPendingStartActions()
                         self.noticeText = "Camera permission denied — enable VanishCam in System Settings."
                         BoundedLogger.shared.log("WARN", "Camera TCC authorization denied by user.")
                         self.refreshUI()
@@ -2649,7 +3765,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         default:
-            pendingCaptureAfterStart = false
+            clearPendingStartActions()
             noticeText = "Camera access denied — enable VanishCam in Privacy & Security → Camera."
             BoundedLogger.shared.log("WARN", "Camera TCC authorization status is denied/restricted.")
             refreshUI()
@@ -2675,7 +3791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !isRunning && !isStopping else { return }
 
         guard let root = projectRoot else {
-            pendingCaptureAfterStart = false
+            clearPendingStartActions()
             noticeText = "App bundle is missing project path — rebuild with build_app.sh."
             BoundedLogger.shared.log("ERROR", "Missing VanishCamProjectRoot in Info.plist.")
             refreshUI()
@@ -2684,14 +3800,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let pythonPath = "\(root)/.venv/bin/python"
         guard FileManager.default.fileExists(atPath: pythonPath) else {
-            pendingCaptureAfterStart = false
+            clearPendingStartActions()
             showNotice("Python environment missing — run 'uv sync && uv run vanish-cam-setup' in the repo.")
             BoundedLogger.shared.log("ERROR", "Missing Python binary at \(pythonPath).")
             refreshUI()
             return
         }
         guard verifyOwnedExecutable(path: pythonPath) else {
-            pendingCaptureAfterStart = false
+            clearPendingStartActions()
             showNotice("Python runtime at .venv/bin/python failed security check.")
             BoundedLogger.shared.log("ERROR", "Refused Python binary at \(pythonPath).")
             refreshUI()
@@ -2715,7 +3831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let curEnv = ProcessInfo.processInfo.environment
         var safeEnv: [String: String] = [
             "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "PYTHONPATH": "\(root)/src",
             "VANISHCAM_MODELS_DIR": "\(root)/models",
             "PYTHONUNBUFFERED": "1",
@@ -2749,7 +3865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             try proc.run()
         } catch {
-            pendingCaptureAfterStart = false
+            clearPendingStartActions()
             try? inPipe.fileHandleForWriting.close()
             try? outPipe.fileHandleForReading.close()
             try? errPipe.fileHandleForReading.close()
@@ -2799,6 +3915,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sendCommand(["cmd": "set_leave_call", "enabled": leaveCallAfterVanish])
         sendCommand(["cmd": "set_onboarding_done", "done": onboardingDone])
         sendCommand(["cmd": "set_reappear_gesture", "enabled": reappearGestureEnabled])
+        sendCommand(["cmd": "set_voice_preset", "preset": voicePreset])
+        sendCommand(["cmd": "set_voice_poof_sfx", "enabled": voicePoofSfx])
+        if pendingVoiceEnableAfterStart {
+            pendingVoiceEnableAfterStart = false
+            sendCommand(["cmd": "set_voice_enabled", "enabled": true])
+        }
+        if pendingVoiceMonitorAfterStart {
+            pendingVoiceMonitorAfterStart = false
+            voiceStarting = true
+            sendCommand(["cmd": "set_voice_monitor", "enabled": true])
+        }
+        if pendingVoiceTestAfterStart {
+            pendingVoiceTestAfterStart = false
+            sendCommand(["cmd": "test_voice"])
+        }
+        if let recLabel = pendingVoiceRecordLabelAfterStart {
+            pendingVoiceRecordLabelAfterStart = nil
+            sendCommand(["cmd": "record_custom_voice", "label": recLabel, "seconds": 8.0])
+        }
         if pendingCaptureAfterStart {
             pendingCaptureAfterStart = false
             sendCommand(["cmd": "capture_bg", "delay": 3.0])
@@ -2910,10 +4045,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         cleanupProcessHandles()
         deleteResidualPreview()
+        try? FileManager.default.removeItem(at: targetThumbURL)
         isStopping = false
         captureQuitsAfter = false
+        clearPendingStartActions()
         engineState = "OFF"
         vcamReady = false
+        voiceEnabled = false
+        voiceStarting = false
+        voiceReady = false
+        voiceMonitor = false
+        voiceAiLoading = false
+        voiceTesting = false
+        voiceRecording = false
+        voiceError = nil
         currentFPS = 0
         currentCountdown = 0
         currentNamasteProgress = 0
@@ -3013,6 +4158,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let np = evt.namaste_progress { currentNamasteProgress = np.isFinite ? np : 0 }
             if let ns = evt.namaste_source { currentNamasteSource = ns }
             if let hc = evt.hands_count { currentHandsCount = hc }
+            if let ve = evt.voice_enabled { voiceEnabled = ve }
+            if let vs = evt.voice_starting { voiceStarting = vs }
+            if let vr = evt.voice_ready { voiceReady = vr }
+            if let vp = evt.voice_preset { voicePreset = vp }
+            if let ps = evt.voice_poof_sfx { voicePoofSfx = ps }
+            if let vm = evt.voice_monitor {
+                if vm || (!voiceStarting && !pendingVoiceMonitorAfterStart) {
+                    voiceMonitor = vm
+                }
+            }
+            if let vi = evt.voice_input_device { voiceInputDevice = vi }
+            if let vo = evt.voice_output_device { voiceOutputDevice = vo }
+            if let vh = evt.voice_has_virtual_mic { voiceHasVirtualMic = vh }
+            if let va = evt.voice_ai_available { voiceAiAvailable = va }
+            if let vl = evt.voice_ai_loading { voiceAiLoading = vl }
+            if let vt = evt.voice_testing { voiceTesting = vt }
+            if let vrec = evt.voice_recording { voiceRecording = vrec }
+            voiceError = evt.voice_error
+            if let clips = evt.voice_custom_clips { voiceCustomClips = clips }
+            if let ins = evt.voice_inputs { voiceInputs = ins }
+            if let outs = evt.voice_outputs { voiceOutputs = outs }
             if let f = evt.fps {
                 currentFPS = f.isFinite ? f : 0
                 if currentFPS > 5 { unexpectedCrashCount = 0 }

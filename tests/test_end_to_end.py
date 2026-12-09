@@ -45,18 +45,22 @@ def _assert_private_mode(path: Path, expected_mode: int) -> None:
         assert stat.S_IMODE(path.stat().st_mode) == expected_mode
 
 
-def test_zero_audio_or_mic_usage():
-    # Static check across Python, Swift, build script, and built Info.plist
+def test_opt_in_local_voice_privacy_boundary(tmp_path):
+    # Only voice.py may touch local PortAudio (sounddevice); never pyaudio or cloud HTTP clients.
     for py_file in (ROOT / "src" / "vanish_cam").glob("*.py"):
         text = py_file.read_text()
-        assert "sounddevice" not in text
         assert "pyaudio" not in text
-    assert "NSMicrophone" not in (ROOT / "macos" / "VanishCamMenuBar.swift").read_text()
-    assert "AVAudio" not in (ROOT / "macos" / "VanishCamMenuBar.swift").read_text()
-    assert "NSMicrophoneUsageDescription" not in (ROOT / "scripts" / "build_app.sh").read_text()
-    plist_path = ROOT / "dist" / "VanishCam.app" / "Contents" / "Info.plist"
-    if plist_path.exists():
-        assert "NSMicrophoneUsageDescription" not in plist_path.read_text()
+        if py_file.name != "voice.py":
+            assert "sounddevice" not in text
+    voice_src = (ROOT / "src" / "vanish_cam" / "voice.py").read_text()
+    for net_mod in ("requests", "httpx", "urllib", "websocket"):
+        assert f"import {net_mod}" not in voice_src
+    assert "NSMicrophoneUsageDescription" in (ROOT / "scripts" / "build_app.sh").read_text()
+
+    from vanish_cam.voice import VoiceEngine
+
+    ve = VoiceEngine(voices_dir=tmp_path / "voices")
+    assert ve.enabled is False and ve.ready is False
 
 
 def test_fit_bgr_frame_aspect_and_channels():
@@ -237,9 +241,14 @@ def test_full_engine_ipc_adversarial_and_privacy_lifecycle(tmp_path: Path):
         send_raw(json.dumps(cmd))
 
     try:
-        # 1. Resilient startup despite corrupt background.jpg
+        # 1. Resilient startup despite corrupt background.jpg (boots in default Virtual BG mode; room bg rejected)
         ev0 = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("state") == "LIVE")
-        assert ev0["has_bg"] is False
+        assert ev0["bg_mode"] == "virtual"
+        assert ev0["has_bg"] is True
+        assert ev0["has_room_bg"] is False
+        send({"cmd": "set_bg_mode", "mode": "real"})
+        ev_real = _wait_event(proc, lambda e: e.get("type") == "status" and e.get("bg_mode") == "real")
+        assert ev_real["has_bg"] is False
 
         # 2. Adversarial malformed JSON & non-dict payloads must NOT crash worker
         send_raw("{broken json")

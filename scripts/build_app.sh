@@ -40,8 +40,7 @@ if ! swiftc "${SWIFT_FLAGS[@]}"; then
   # Fallback for Macs where default CLT SDK point-version drifted from swiftc
   SDK_FALLBACK=""
   for cand in \
-    /Library/Developer/CommandLineTools/SDKs/MacOSX15*.sdk \
-    /Library/Developer/CommandLineTools/SDKs/MacOSX14*.sdk \
+    /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk \
     /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX*.sdk; do
     if [[ -d "$cand" ]]; then
       SDK_FALLBACK="$cand"
@@ -74,15 +73,19 @@ cat > "$PLIST" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSMultipleInstancesProhibited</key>
     <true/>
     <key>NSCameraUsageDescription</key>
     <string>VanishCam reads your webcam locally to detect the Namaste gesture and stream your vanish effect to OBS Virtual Camera.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>VanishCam processes your microphone audio locally to apply studio character voices, custom 10-second AI voice clones, and smoke poof SFX to your virtual mic.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>VanishCam can open Terminal to run optional one-time driver or AI voice setup commands when you click Install.</string>
     <key>NSCameraUseContinuityCameraDeviceType</key>
     <true/>
 </dict>
@@ -112,15 +115,18 @@ if ! swiftc "${SEG_FLAGS[@]}"; then
   if [[ -n "${SDK_FALLBACK:-}" ]]; then
     swiftc -sdk "$SDK_FALLBACK" "${SEG_FLAGS[@]}"
   else
+    SEG_OK=0
     for cand in \
-      /Library/Developer/CommandLineTools/SDKs/MacOSX15*.sdk \
-      /Library/Developer/CommandLineTools/SDKs/MacOSX14*.sdk \
+      /Library/Developer/CommandLineTools/SDKs/MacOSX*.sdk \
       /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX*.sdk; do
       if [[ -d "$cand" ]]; then
-        swiftc -sdk "$cand" "${SEG_FLAGS[@]}"
-        break
+        swiftc -sdk "$cand" "${SEG_FLAGS[@]}" && SEG_OK=1 && break
       fi
     done
+    if [[ "$SEG_OK" -ne 1 ]]; then
+      echo "ERROR: Failed to compile libapple_vision_seg.dylib" >&2
+      exit 1
+    fi
   fi
 fi
 if [[ -f "$SEG_DYLIB" ]]; then

@@ -8,7 +8,8 @@
   a console window, and checks for OBS Studio Virtual Camera.
 #>
 param(
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$WithVoiceAI
 )
 
 Set-StrictMode -Version Latest
@@ -30,8 +31,13 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 Write-Host "==> 2/4 Syncing Python environment (uv sync)..." -ForegroundColor Cyan
 & uv sync
 
-Write-Host "==> 3/4 Downloading & SHA-256 verifying vision models..." -ForegroundColor Cyan
-& uv run vanish-cam-setup
+if ($WithVoiceAI) {
+    Write-Host "==> 3/4 Downloading & SHA-256 verifying vision + streaming AI voice models..." -ForegroundColor Cyan
+    & uv run vanish-cam-setup --voice-models --speaker-encoder
+} else {
+    Write-Host "==> 3/4 Downloading & SHA-256 verifying vision models..." -ForegroundColor Cyan
+    & uv run vanish-cam-setup
+}
 
 Write-Host "==> 4/4 Creating Desktop & Start Menu shortcuts..." -ForegroundColor Cyan
 $PythonW = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
@@ -65,6 +71,7 @@ if (-not (Test-Path $ObsExe)) {
     Write-Host "  Install: winget install OBSProject.OBSStudio"
     Write-Host "  Then open OBS once -> Start Virtual Camera -> Stop Virtual Camera -> close OBS."
 }
+Write-Host "Optional Voice Studio Virtual Mic: winget install VB-Audio.VBCABLE (then pick CABLE Output in Teams/Zoom)." -ForegroundColor DarkGray
 
 Write-Host ""
 Write-Host "Installed VanishCam shortcuts on Desktop and Start Menu." -ForegroundColor Green

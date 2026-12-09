@@ -74,17 +74,29 @@ if _CACHE_IS_TEMP:
 os.environ.setdefault("MPLCONFIGDIR", str(_CACHE_DIR / "mpl"))
 
 import cv2
-import mediapipe as mp
 import numpy as np
 import pyvirtualcam
-from mediapipe.tasks import python as mp_python
-from mediapipe.tasks.python import vision
+
+_MP_MODS: tuple[Any, Any, Any] | None = None
+
+
+def _load_mediapipe() -> tuple[Any, Any, Any]:
+    """Lazy-load MediaPipe off the startup critical path (saves 2-5s on Turn On!)."""
+    global _MP_MODS
+    if _MP_MODS is None:
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        _MP_MODS = (mp, mp_python, vision)
+    return _MP_MODS
 
 from vanish_cam.apple_seg import AppleVisionHandDetector, AppleVisionSegmenter
 from vanish_cam.background import BackgroundCompositor
 from vanish_cam.call_leave import leave_active_call_windows
 from vanish_cam.gesture import VALID_GESTURE_MODES, NamasteTrigger, Point2D
 from vanish_cam.models_manifest import EXPECTED_MODEL_SHA256, default_models_dir
+from vanish_cam.voice import VoiceEngine
 from vanish_cam.vortex import (
     VALID_EFFECT_STYLES,
     DustDevilEffect,
@@ -139,13 +151,17 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+_EMIT_LOCK = threading.Lock()
+
+
 def emit_event(payload: dict[str, Any]) -> None:
     if sys.stdout is None:
         return
     try:
         line = EVENT_PREFIX + json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        with _EMIT_LOCK:
+            sys.stdout.write(line)
+            sys.stdout.flush()
     except (AttributeError, BrokenPipeError, OSError, ValueError):
         pass
 
@@ -363,7 +379,7 @@ class VanishEngine:
         self.gui_mode = bool(gui_mode)
 
         self.state = EngineState.LIVE
-        self.bg_mode = BgMode.VIRTUAL if (self.gui_mode or self._offline_render) else BgMode.REAL
+        self.bg_mode = BgMode.VIRTUAL
         self.effect_style: str = "poof"
         self.gesture_mode: str = "namaste"
         self.onboarding_done: bool = False
@@ -413,11 +429,11 @@ class VanishEngine:
         self._vortex = DustDevilEffect(width=self.width, height=self.height, style=self.effect_style)
 
         self._apple_hand: AppleVisionHandDetector | None = None
-        self._hand_landmarker: vision.HandLandmarker | None = None
-        self._pose_landmarker: vision.PoseLandmarker | None = None
+        self._hand_landmarker: Any = None
+        self._pose_landmarker: Any = None
         self._apple_seg: AppleVisionSegmenter | None = None
         self._apple_seg_checked: bool = False
-        self._segmenter: vision.ImageSegmenter | None = None
+        self._segmenter: Any = None
         self._segmenter_is_multiclass: bool = False
         self._segmenter_failed: bool = False
         self._last_mask: np.ndarray | None = None
@@ -439,6 +455,16 @@ class VanishEngine:
         self._cap: cv2.VideoCapture | None = None
         self._vcam: pyvirtualcam.Camera | None = None
         self._writer: cv2.VideoWriter | None = None
+        self._voice: VoiceEngine | None = (
+            None
+            if self._offline_render
+            else VoiceEngine(
+                voices_dir=APP_SUPPORT_DIR / "voices",
+                on_notice=self._emit_voice_notice,
+                on_status_change=self._request_voice_status,
+                on_config_change=self._request_config_save,
+            )
+        )
 
         self._load_saved_config()
         if effect_style in VALID_EFFECT_STYLES:
@@ -480,9 +506,23 @@ class VanishEngine:
                     self.onboarding_done = cfg["onboarding_done"]
                 if isinstance(cfg.get("leave_call_after_vanish"), bool):
                     self.leave_call_after_vanish = cfg["leave_call_after_vanish"]
+                if isinstance(cfg.get("gesture_enabled"), bool):
+                    self.gesture_enabled = cfg["gesture_enabled"]
+                if not self._no_reappear and isinstance(cfg.get("reappear_gesture"), bool):
+                    self.reappear_gesture = cfg["reappear_gesture"]
                 label = cfg.get("virtual_bg_label")
                 if isinstance(label, str) and label.strip():
                     self.virtual_bg_label = label[:48]
+                if self._voice is not None:
+                    raw_vp = cfg.get("voice_preset")
+                    if isinstance(raw_vp, str) and raw_vp.strip():
+                        self._voice.set_preset(raw_vp.strip(), silent=True)
+                    if isinstance(cfg.get("voice_poof_sfx"), bool):
+                        self._voice.poof_sfx_enabled = cfg["voice_poof_sfx"]
+                    for attr, key in (("input_device_name", "voice_input_device"), ("output_device_name", "voice_output_device")):
+                        v = cfg.get(key)
+                        if isinstance(v, str) and v.strip():
+                            setattr(self._voice, attr, v.strip()[:96])
         except Exception as exc:
             LOG.warning("Could not load config.json: %s", exc)
 
@@ -504,10 +544,21 @@ class VanishEngine:
                     "effect_style": self.effect_style,
                     "virtual_bg_label": self.virtual_bg_label,
                     "gesture_mode": self.gesture_mode,
+                    "gesture_enabled": self.gesture_enabled,
+                    "reappear_gesture": self.reappear_gesture,
                     "onboarding_done": self.onboarding_done,
                     "leave_call_after_vanish": self.leave_call_after_vanish,
                 }
             )
+            if self._voice is not None:
+                existing.update(
+                    {
+                        "voice_preset": self._voice.preset,
+                        "voice_poof_sfx": self._voice.poof_sfx_enabled,
+                        "voice_input_device": self._voice.input_device_name,
+                        "voice_output_device": self._voice.output_device_name,
+                    }
+                )
             payload = json.dumps(existing, separators=(",", ":")).encode("utf-8")
             _atomic_write_private(self.config_path, payload)
         except Exception as exc:
@@ -629,35 +680,21 @@ class VanishEngine:
 
     # MARK: - MediaPipe Detectors & Devices
 
-    def _init_detectors(self) -> None:
+    def _verify_required_models(self) -> Path:
         hand_path = self.models_dir / "hand_landmarker.task"
         if not hand_path.exists():
             raise FileNotFoundError(f"Missing hand model: {hand_path}")
         if not _verify_model_sha256(hand_path):
             raise RuntimeError(f"Hand model failed SHA-256 verification: {hand_path.name}")
+        return hand_path
 
-        # Prefer native Apple Vision ANE hand detector on macOS (resolves both pressed
-        # Namaste palms separately at ~6ms/frame without MediaPipe's NMS palm-merge bug).
-        apple_hand = AppleVisionHandDetector(max_hands=4)
-        if apple_hand.available:
-            self._apple_hand = apple_hand
-        else:
-            self._apple_hand = None
-
-        h_opts = vision.HandLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=str(hand_path)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=4,
-            min_hand_detection_confidence=0.30,
-            min_hand_presence_confidence=0.30,
-            min_tracking_confidence=0.50,
-        )
-        self._hand_landmarker = vision.HandLandmarker.create_from_options(h_opts)
-        self._last_hand_ts_ms = 0
-
+    def _ensure_pose_landmarker(self) -> None:
+        if self._pose_landmarker is not None:
+            return
         pose_path = self.models_dir / "pose_landmarker_lite.task"
         if pose_path.exists() and _verify_model_sha256(pose_path):
             try:
+                _, mp_python, vision = _load_mediapipe()
                 p_opts = vision.PoseLandmarkerOptions(
                     base_options=mp_python.BaseOptions(model_asset_path=str(pose_path)),
                     running_mode=vision.RunningMode.VIDEO,
@@ -673,6 +710,35 @@ class VanishEngine:
             except Exception as exc:
                 LOG.warning("PoseLandmarker unavailable (%s); continuing with Hand detector.", exc)
                 self._pose_landmarker = None
+
+    def _init_detectors(self) -> None:
+        hand_path = self._verify_required_models()
+
+        # Prefer native Apple Vision ANE hand detector on macOS (resolves both pressed
+        # Namaste palms separately at ~6ms/frame without MediaPipe's NMS palm-merge bug).
+        apple_hand = AppleVisionHandDetector(max_hands=4)
+        if apple_hand.available:
+            self._apple_hand = apple_hand
+        else:
+            self._apple_hand = None
+
+        # Only load MediaPipe HandLandmarker when Apple Vision ANE isn't available
+        if self._apple_hand is None:
+            _, mp_python, vision = _load_mediapipe()
+            h_opts = vision.HandLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(hand_path)),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=4,
+                min_hand_detection_confidence=0.30,
+                min_hand_presence_confidence=0.30,
+                min_tracking_confidence=0.50,
+            )
+            self._hand_landmarker = vision.HandLandmarker.create_from_options(h_opts)
+            self._last_hand_ts_ms = 0
+
+        # PoseLandmarker is only used for Namaste chest-proximity fallback; lazy-load on demand!
+        if self._namaste.gesture_mode == "namaste":
+            self._ensure_pose_landmarker()
 
     def _reset_detectors(self) -> None:
         self._bg_comp.reset()
@@ -700,56 +766,74 @@ class VanishEngine:
 
     def _gesture_worker_loop(self) -> None:
         """Runs HandLandmarker + PoseLandmarker off the main video thread so FPS stays high."""
-        while not self._stop_requested:
-            self._gesture_event.wait(timeout=0.25)
-            self._gesture_event.clear()
-            if self._stop_requested:
-                break
-
-            with self._gesture_lock:
-                reinit = self._gesture_reinit_requested
-                reset = self._gesture_reset_requested
-                pending_mode = self._gesture_mode_pending
-                suppress_until = self._gesture_suppress_until
-                slot = self._gesture_frame_slot
-                self._gesture_reinit_requested = False
-                self._gesture_reset_requested = False
-                self._gesture_mode_pending = None
-                self._gesture_frame_slot = None
-
-            if reinit:
-                for attr in ("_apple_hand", "_hand_landmarker", "_pose_landmarker"):
-                    obj = getattr(self, attr, None)
-                    if obj is not None:
-                        try:
-                            obj.close()
-                        except Exception:
-                            pass
-                        setattr(self, attr, None)
+        try:
+            if not self._stop_requested:
                 try:
                     self._init_detectors()
                 except Exception as exc:
-                    LOG.warning("Detector reinit failed: %s", exc)
+                    LOG.warning("Async gesture detector init failed: %s", exc)
+            while not self._stop_requested:
+                self._gesture_event.wait(timeout=0.25)
+                self._gesture_event.clear()
+                if self._stop_requested:
+                    break
 
-            if pending_mode is not None:
-                self._namaste.set_mode(pending_mode)
-                self._namaste_progress = 0.0
-
-            if reset:
-                self._namaste.reset()
-                if suppress_until > -1e8:
-                    self._namaste.suppress(suppress_until, seconds=0.0)
-                self._namaste_progress = 0.0
-
-            if slot is None:
-                continue
-
-            frame_copy, ts = slot
-            triggered, _ = self._detect_namaste(frame_copy, ts)
-            if triggered:
                 with self._gesture_lock:
-                    if not self._gesture_reset_requested:
-                        self._gesture_pending_trigger = True
+                    reinit = self._gesture_reinit_requested
+                    reset = self._gesture_reset_requested
+                    pending_mode = self._gesture_mode_pending
+                    suppress_until = self._gesture_suppress_until
+                    slot = self._gesture_frame_slot
+                    self._gesture_reinit_requested = False
+                    self._gesture_reset_requested = False
+                    self._gesture_mode_pending = None
+                    self._gesture_frame_slot = None
+
+                if reinit:
+                    for attr in ("_apple_hand", "_hand_landmarker", "_pose_landmarker"):
+                        obj = getattr(self, attr, None)
+                        if obj is not None:
+                            try:
+                                obj.close()
+                            except Exception:
+                                pass
+                            setattr(self, attr, None)
+                    try:
+                        self._init_detectors()
+                    except Exception as exc:
+                        LOG.warning("Detector reinit failed: %s", exc)
+
+                if pending_mode is not None:
+                    self._namaste.set_mode(pending_mode)
+                    self._namaste_progress = 0.0
+                    if pending_mode == "namaste":
+                        self._ensure_pose_landmarker()
+
+                if reset:
+                    self._namaste.reset()
+                    if suppress_until > -1e8:
+                        self._namaste.suppress(suppress_until, seconds=0.0)
+                    self._namaste_progress = 0.0
+
+                if slot is None:
+                    continue
+
+                frame_copy, ts = slot
+                triggered, _ = self._detect_namaste(frame_copy, ts)
+                if triggered:
+                    with self._gesture_lock:
+                        if not self._gesture_reset_requested:
+                            self._gesture_pending_trigger = True
+        finally:
+            # Exclusively own detector teardown so _cleanup() never races on native C++/Swift handles
+            for attr in ("_apple_hand", "_hand_landmarker", "_pose_landmarker"):
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
 
     def _pop_gesture_trigger(self) -> bool:
         """Non-blocking immediate check for pending background trigger (0ms video-loop lag)."""
@@ -769,11 +853,12 @@ class VanishEngine:
         self._gesture_event.set()
         return False
 
-    def _ensure_segmenter(self) -> vision.ImageSegmenter | None:
+    def _ensure_segmenter(self) -> Any:
         if self._segmenter is not None:
             return self._segmenter
         if self._segmenter_failed:
             return None
+        _, mp_python, vision = _load_mediapipe()
 
         # Prefer high-precision 6-class selfie segmenter (zero room/chair/doorframe leaks);
         # cleanly fall back to lightweight landscape segmenter if multiclass is absent.
@@ -839,8 +924,7 @@ class VanishEngine:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         cap.set(cv2.CAP_PROP_FPS, self.fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        for _ in range(4):
-            cap.read()
+        cap.read()
         LOG.info("Opened webcam index=%d", index)
         return cap
 
@@ -906,6 +990,7 @@ class VanishEngine:
         if seg is None:
             return None
         try:
+            mp, _, _ = _load_mediapipe()
             if self._segmenter_is_multiclass:
                 small_rgb = cv2.cvtColor(
                     cv2.resize(bgr_frame, (256, 256), interpolation=cv2.INTER_AREA),
@@ -969,6 +1054,7 @@ class VanishEngine:
 
         if not used_apple_hands and self._hand_landmarker is not None:
             try:
+                mp, _, _ = _load_mediapipe()
                 hand_rgb = cv2.cvtColor(_downscale_max_edge(bgr_frame, 640), cv2.COLOR_BGR2RGB)
                 mp_hand_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=hand_rgb)
                 ts_ms = max(self._last_hand_ts_ms + 1, int(now * 1000))
@@ -986,6 +1072,7 @@ class VanishEngine:
         # Skip PoseLandmarker when in peace/wave mode (saves ~8ms/frame CPU; pose only needed for namaste)
         if self._pose_landmarker is not None and self._namaste.gesture_mode == "namaste":
             try:
+                mp, _, _ = _load_mediapipe()
                 pose_rgb = cv2.cvtColor(_downscale_max_edge(bgr_frame, 384), cv2.COLOR_BGR2RGB)
                 mp_pose_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=pose_rgb)
                 ts_ms = max(self._last_pose_ts_ms + 1, int(now * 1000))
@@ -1020,6 +1107,21 @@ class VanishEngine:
 
     # MARK: - State Machine Transitions
 
+    def _emit_voice_notice(self, level: str, message: str) -> None:
+        emit_event({"type": "notice", "level": level, "message": message})
+
+    def _request_voice_status(self) -> None:
+        try:
+            self._cmd_queue.put_nowait({"cmd": "ping"})
+        except queue.Full:
+            pass
+
+    def _request_config_save(self) -> None:
+        try:
+            self._cmd_queue.put_nowait({"cmd": "_save_config"})
+        except queue.Full:
+            pass
+
     def _start_vanish(self, live_frame: np.ndarray | None, now: float) -> None:
         self._reset_namaste_async()
         target = self._active_vanish_target()
@@ -1033,6 +1135,8 @@ class VanishEngine:
             return
         self._last_mask = self._segment_person(live_frame)
         self._vortex.start(bounds_from_mask(self._last_mask), clean_bg=target)
+        if self._voice is not None:
+            self._voice.trigger_poof_sfx()
         self._anim_start = now
         self.state = EngineState.VANISHING
         LOG.info("State -> VANISHING (mode=%s)", self.bg_mode.value)
@@ -1165,6 +1269,7 @@ class VanishEngine:
             if isinstance(val, bool):
                 self.gesture_enabled = val
                 self._reset_namaste_async()
+                self._save_config()
                 self._emit_status(now)
         elif cmd == "set_gesture_mode":
             raw_gm = cmd_obj.get("mode")
@@ -1197,6 +1302,7 @@ class VanishEngine:
             if isinstance(val, bool):
                 self.reappear_gesture = val
                 self._reset_namaste_async()
+                self._save_config()
                 self._emit_status(now)
         elif cmd == "set_preview":
             val = cmd_obj.get("enabled")
@@ -1223,6 +1329,67 @@ class VanishEngine:
                 except Exception as exc:
                     LOG.warning("Camera switch failed (idx=%d): %s", raw_idx, exc)
                     emit_event({"type": "notice", "level": "error", "message": str(exc)})
+        elif cmd == "set_voice_enabled" and self._voice is not None:
+            val = cmd_obj.get("enabled")
+            if isinstance(val, bool):
+                if val:
+                    self._voice.start_async()
+                else:
+                    self._voice.stop()
+                self._emit_status(now)
+        elif cmd == "set_voice_preset" and self._voice is not None:
+            raw_vp = cmd_obj.get("preset")
+            if isinstance(raw_vp, str) and raw_vp.strip():
+                if self._voice.set_preset(raw_vp.strip()):
+                    self._save_config()
+                self._emit_status(now)
+        elif cmd == "set_voice_poof_sfx" and self._voice is not None:
+            val = cmd_obj.get("enabled")
+            if isinstance(val, bool):
+                self._voice.poof_sfx_enabled = val
+                self._save_config()
+                self._emit_status(now)
+        elif cmd == "set_voice_monitor" and self._voice is not None:
+            val = cmd_obj.get("enabled")
+            if isinstance(val, bool):
+                self._voice.set_monitor(val)
+                self._emit_status(now)
+        elif cmd == "set_voice_input" and self._voice is not None:
+            raw_in = cmd_obj.get("name")
+            self._voice.input_device_name = raw_in.strip()[:96] if isinstance(raw_in, str) and raw_in.strip() else None
+            if self._voice.enabled or self._voice.monitor_enabled:
+                self._voice.start_async()
+            self._save_config()
+            self._emit_status(now)
+        elif cmd == "set_voice_output" and self._voice is not None:
+            raw_out = cmd_obj.get("name")
+            self._voice.output_device_name = raw_out.strip()[:96] if isinstance(raw_out, str) and raw_out.strip() else None
+            if self._voice.enabled:
+                self._voice.start_async()
+            self._save_config()
+            self._emit_status(now)
+        elif cmd == "add_custom_voice" and self._voice is not None:
+            raw_path = cmd_obj.get("path")
+            raw_lbl = cmd_obj.get("label")
+            lbl = raw_lbl.strip()[:28] if isinstance(raw_lbl, str) and raw_lbl.strip() else None
+            if isinstance(raw_path, str) and raw_path.strip():
+                self._voice.import_custom_voice_async(raw_path, label=lbl)
+        elif cmd == "_save_config":
+            self._save_config()
+            self._emit_status(now)
+        elif cmd == "record_custom_voice" and self._voice is not None:
+            raw_lbl = cmd_obj.get("label")
+            lbl = raw_lbl.strip()[:28] if isinstance(raw_lbl, str) and raw_lbl.strip() else "Custom Voice"
+            secs = max(3.0, min(15.0, _safe_float(cmd_obj.get("seconds", 8.0), 8.0)))
+            self._voice.record_custom_voice_async(lbl, seconds=secs)
+        elif cmd == "delete_custom_voice" and self._voice is not None:
+            raw_slug = cmd_obj.get("slug")
+            if isinstance(raw_slug, str) and raw_slug.strip():
+                if self._voice.delete_custom_voice(raw_slug.strip()):
+                    self._save_config()
+                self._emit_status(now)
+        elif cmd == "test_voice" and self._voice is not None:
+            self._voice.run_voice_test_async(3.5)
         elif cmd == "ping":
             self._emit_status(now)
 
@@ -1239,33 +1406,34 @@ class VanishEngine:
             else 0.0
         )
         target_ready = self._active_vanish_target() is not None
-        emit_event(
-            {
-                "type": "status",
-                "state": self.state.value,
-                "bg_mode": self.bg_mode.value,
-                "effect_style": self.effect_style,
-                "virtual_bg_label": self.virtual_bg_label,
-                "bg_revision": self.bg_revision,
-                "has_bg": target_ready,
-                "has_room_bg": self._clean_bg is not None,
-                "vcam_ready": self.vcam_ready,
-                "vcam_device": self.vcam_device,
-                "vcam_error": self.vcam_error,
-                "gesture_enabled": self.gesture_enabled,
-                "gesture_mode": self.gesture_mode,
-                "onboarding_done": self.onboarding_done,
-                "leave_call_after_vanish": self.leave_call_after_vanish,
-                "reappear_gesture": self.reappear_gesture,
-                "preview_enabled": self.preview_enabled,
-                "camera_index": self.camera_index,
-                "countdown": round(_safe_float(countdown, 0.0), 2),
-                "namaste_progress": round(_safe_float(self._namaste_progress, 0.0), 2),
-                "namaste_source": self._namaste_source,
-                "hands_count": self._last_hands_count,
-                "fps": round(_safe_float(fps, 0.0), 1),
-            }
-        )
+        payload: dict[str, Any] = {
+            "type": "status",
+            "state": self.state.value,
+            "bg_mode": self.bg_mode.value,
+            "effect_style": self.effect_style,
+            "virtual_bg_label": self.virtual_bg_label,
+            "bg_revision": self.bg_revision,
+            "has_bg": target_ready,
+            "has_room_bg": self._clean_bg is not None,
+            "vcam_ready": self.vcam_ready,
+            "vcam_device": self.vcam_device,
+            "vcam_error": self.vcam_error,
+            "gesture_enabled": self.gesture_enabled,
+            "gesture_mode": self.gesture_mode,
+            "onboarding_done": self.onboarding_done,
+            "leave_call_after_vanish": self.leave_call_after_vanish,
+            "reappear_gesture": self.reappear_gesture,
+            "preview_enabled": self.preview_enabled,
+            "camera_index": self.camera_index,
+            "countdown": round(_safe_float(countdown, 0.0), 2),
+            "namaste_progress": round(_safe_float(self._namaste_progress, 0.0), 2),
+            "namaste_source": self._namaste_source,
+            "hands_count": self._last_hands_count,
+            "fps": round(_safe_float(fps, 0.0), 1),
+        }
+        if self._voice is not None:
+            payload.update(self._voice.status_dict())
+        emit_event(payload)
 
     def _stdin_loop(self) -> None:
         if sys.platform == "win32":
@@ -1423,8 +1591,10 @@ class VanishEngine:
             signal.signal(signal.SIGINT, _on_signal)
 
         try:
+            self._verify_required_models()
             self._cap = self._open_camera(self.camera_index)
-            self._init_detectors()
+            if self._offline_render:
+                self._init_detectors()
             if self.record_out:
                 self._writer = self._open_record_writer()
             self._open_vcam()
@@ -1763,12 +1933,32 @@ class VanishEngine:
             self._handle_command({"cmd": "set_leave_call", "enabled": not self.leave_call_after_vanish}, self._last_live_frame, now)
             self._gui_notice = f"Leave call after vanish: {'ON' if self.leave_call_after_vanish else 'OFF'}"
             self._gui_notice_until = now + 2.5
+        elif ch == "a" and self._voice is not None:
+            want_on = not (self._voice.enabled or self._voice.starting)
+            self._handle_command({"cmd": "set_voice_enabled", "enabled": want_on}, self._last_live_frame, now)
+            self._gui_notice = f"Voice Studio: {'Starting (' + self._voice.preset + ')…' if want_on else 'OFF'}"
+            self._gui_notice_until = now + 3.0
+        elif ch == "c" and self._voice is not None:
+            from vanish_cam.voice import BUILTIN_AI_VOICES, VALID_STUDIO_PRESETS
+
+            cycle = list(VALID_STUDIO_PRESETS) + [f"ai:{s}" for s, _, _ in BUILTIN_AI_VOICES]
+            idx = (cycle.index(self._voice.preset) + 1) % len(cycle) if self._voice.preset in cycle else 0
+            self._handle_command({"cmd": "set_voice_preset", "preset": cycle[idx]}, self._last_live_frame, now)
+            self._gui_notice = f"Voice preset: {self._voice.preset}"
+            self._gui_notice_until = now + 2.5
 
     def _cleanup(self) -> None:
         self._stop_requested = True
+        if self._voice is not None:
+            try:
+                self._voice.stop(notify=False, shutdown=True)
+            except Exception:
+                pass
         self._gesture_event.set()
+        gesture_alive = False
         if self._gesture_thread is not None and self._gesture_thread.is_alive():
             self._gesture_thread.join(timeout=1.5)
+            gesture_alive = self._gesture_thread.is_alive()
         self._gesture_thread = None
         if self.gui_mode:
             try:
@@ -1794,7 +1984,11 @@ class VanishEngine:
             except Exception:
                 pass
             self._cap = None
-        for attr in ("_apple_hand", "_hand_landmarker", "_pose_landmarker", "_segmenter", "_apple_seg"):
+        # Only close gesture detectors here when gesture thread is not running (offline render / joined)
+        close_attrs = ("_segmenter", "_apple_seg") if gesture_alive else (
+            "_apple_hand", "_hand_landmarker", "_pose_landmarker", "_segmenter", "_apple_seg"
+        )
+        for attr in close_attrs:
             obj = getattr(self, attr, None)
             if obj is not None:
                 try:

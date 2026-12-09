@@ -38,7 +38,7 @@ English · [简体中文](README_ZH.md)
   - **Smoke Poof** *(default)* — 54-frame raymarched 3D volumetric magician smoke cloud that engulfs your silhouette and drifts into mist.
   - **Soft Mist** — Minimal vapor dissolve for corporate calls.
   - **Dust Devil** — 48-frame 3D volumetric swirling tornado vortex.
-- **Optional Extra — Built-In Voice Studio (`v0.4.0`, 100% Local & Opt-In):**
+- **Optional Extra — Built-In Voice Studio (`v0.5.0`, 100% Local & Opt-In):**
   - **8 Instant `<35ms` Studio Voices (`<0.5%` CPU, zero GPU):** `Normal Mic`, `Podcast Pro` (broadcast mic EQ), `Cinema Narrator` (deep chest-resonance broadcast voice), `Dark Helmet`, `1940s Radio`, `Helium`, `Cyber Droid`, and `God Voice`.
   - **Live Streaming Neural AI Voices (`MeanVC2-ONNX int8`, zero PyTorch):** 3 built-in CC0 Public Domain narrators (**✨ Velvet Narrator**, **✨ Movie Trailer**, **✨ British Narrator**) + **+ Drop 10s Clip…** / **Record 8s** for any local speech clip. Cold-loads in `~290ms`, converts 120ms streaming chunks in `~40ms` on CPU (`~0.5s` end-to-end streaming latency), and caches `1 KB` speaker embeddings locally (`0600`).
   - **Smoke Poof SFX + `Test 4s` Preview** — hear your altered voice on speakers before even installing a virtual mic, and optionally fire a smoke-poof SFX into your call when you vanish.

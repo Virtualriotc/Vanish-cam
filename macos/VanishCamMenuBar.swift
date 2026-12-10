@@ -127,6 +127,9 @@ struct EngineStatus: Decodable {
     let voice_testing: Bool?
     let voice_recording: Bool?
     let voice_error: String?
+    let voice_warning: String?
+    let voice_in_level: Double?
+    let voice_out_level: Double?
     let voice_custom_clips: [CustomVoiceOption]?
     let voice_inputs: [String]?
     let voice_outputs: [String]?
@@ -186,6 +189,9 @@ final class PanelViewModel: ObservableObject {
     @Published var voiceTesting = false
     @Published var voiceRecording = false
     @Published var voiceError: String?
+    @Published var voiceWarning: String?
+    @Published var voiceInLevel: Double = 0
+    @Published var voiceOutLevel: Double = 0
     @Published var voiceCustomClips: [CustomVoiceOption] = []
     @Published var voiceInputs: [String] = []
     @Published var voiceOutputs: [String] = []
@@ -980,6 +986,16 @@ struct VanishCamPanelView: View {
                 dismissible: false
             )
         }
+        if let vwarn = vm.voiceWarning, !vwarn.isEmpty {
+            return BannerInfo(
+                icon: "exclamationmark.triangle.fill",
+                text: vwarn,
+                tint: .orange,
+                actionTitle: "Voice Studio",
+                action: { withAnimation(.easeOut(duration: 0.15)) { showVoice = true } },
+                dismissible: false
+            )
+        }
         if vm.isRunning && vm.engineState == "LIVE" && !vm.hasBackground {
             return BannerInfo(
                 icon: "sparkles",
@@ -1470,13 +1486,27 @@ struct VanishCamPanelView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         .background(Color.purple.opacity(0.24), in: Capsule())
-                    } else if vm.voiceReady {
-                        Text("Live · \(vm.voiceOutputDevice ?? "BlackHole 2ch")")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.35, green: 0.92, blue: 0.58))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.green.opacity(0.16), in: Capsule())
+                    } else if vm.voiceReady || vm.voiceMonitor {
+                        HStack(spacing: 6) {
+                            Text(vm.voiceReady ? "Live · \(vm.voiceOutputDevice ?? "BlackHole 2ch")" : "Hearing Live")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.35, green: 0.92, blue: 0.58))
+                            // Live 6-bar VU meter showing active mic -> DSP signal
+                            let vu = max(vm.voiceOutLevel, vm.voiceInLevel)
+                            HStack(spacing: 2) {
+                                ForEach(0..<6, id: \.self) { idx in
+                                    let thresh = Double(idx + 1) / 6.5
+                                    let lit = vu >= thresh * 0.85
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(lit ? (idx >= 5 ? Color.orange : Color(red: 0.30, green: 0.92, blue: 0.55)) : Color.white.opacity(0.18))
+                                        .frame(width: 2.5, height: CGFloat(5 + idx * 1))
+                                }
+                            }
+                            .frame(height: 11, alignment: .bottom)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.16), in: Capsule())
                     } else if !vm.voiceHasVirtualMic {
                         Button {
                             vm.onInstallBlackHole?()
@@ -1698,7 +1728,7 @@ struct VanishCamPanelView: View {
 
                     if !vm.voiceInputs.isEmpty {
                         Menu {
-                            Button("Auto (System Default)") { vm.onSelectVoiceInput?("") }
+                            Button("Auto (Smart · Best for Calls)") { vm.onSelectVoiceInput?("") }
                             Divider()
                             ForEach(vm.voiceInputs, id: \.self) { name in
                                 Button(name) { vm.onSelectVoiceInput?(name) }
@@ -1734,8 +1764,23 @@ struct VanishCamPanelView: View {
                     }
                 }
 
-                // Inline live feedback strip (visible during Test 4s, Record 8s, Copy command, errors)
-                if let msg = vm.noticeText ?? vm.voiceError, !msg.isEmpty {
+                // Inline live feedback / Teams safety strip (warning > error > notice > Teams Custom Setup reminder)
+                if let warnMsg = vm.voiceWarning ?? vm.voiceError, !warnMsg.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange)
+                        Text(warnMsg)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.95))
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75))
+                } else if let msg = vm.noticeText, !msg.isEmpty {
                     HStack(spacing: 6) {
                         Image(systemName: "info.circle.fill")
                             .font(.system(size: 11))
@@ -1745,19 +1790,32 @@ struct VanishCamPanelView: View {
                             .foregroundStyle(.white.opacity(0.88))
                             .lineLimit(2)
                         Spacer(minLength: 4)
-                        if vm.noticeText != nil {
-                            Button { vm.onDismissNotice?() } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.55))
-                            }
-                            .buttonStyle(.plain)
+                        Button { vm.onDismissNotice?() } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.55))
                         }
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 6)
                     .background(Color.blue.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.blue.opacity(0.32), lineWidth: 0.75))
+                } else if vm.voiceEnabled || vm.voiceReady {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color(red: 0.35, green: 0.90, blue: 0.58))
+                        Text("Teams Custom Setup: Speaker = AirPods/Speakers (never BlackHole) · Mic = BlackHole 2ch · Noise Suppression = Off")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.76))
+                            .lineLimit(2)
+                        Spacer(minLength: 2)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75))
                 }
             }
             .padding(16)
@@ -2304,6 +2362,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var voiceTesting = false
     private var voiceRecording = false
     private var voiceError: String?
+    private var voiceWarning: String?
+    private var voiceInLevel: Double = 0
+    private var voiceOutLevel: Double = 0
     private var voiceCustomClips: [CustomVoiceOption] = []
     private var voiceInputs: [String] = []
     private var voiceOutputs: [String] = []
@@ -3009,6 +3070,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panelVM.voiceTesting = voiceTesting
         panelVM.voiceRecording = voiceRecording
         panelVM.voiceError = voiceError
+        panelVM.voiceWarning = voiceWarning
+        panelVM.voiceInLevel = voiceInLevel
+        panelVM.voiceOutLevel = voiceOutLevel
         panelVM.voiceCustomClips = voiceCustomClips
         panelVM.voiceInputs = voiceInputs
         panelVM.voiceOutputs = voiceOutputs
@@ -4059,6 +4123,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         voiceTesting = false
         voiceRecording = false
         voiceError = nil
+        voiceWarning = nil
+        voiceInLevel = 0
+        voiceOutLevel = 0
         currentFPS = 0
         currentCountdown = 0
         currentNamasteProgress = 0
@@ -4168,14 +4235,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     voiceMonitor = vm
                 }
             }
-            if let vi = evt.voice_input_device { voiceInputDevice = vi }
-            if let vo = evt.voice_output_device { voiceOutputDevice = vo }
+            if evt.voice_preset != nil {
+                voiceInputDevice = evt.voice_input_device
+                voiceOutputDevice = evt.voice_output_device
+            }
             if let vh = evt.voice_has_virtual_mic { voiceHasVirtualMic = vh }
             if let va = evt.voice_ai_available { voiceAiAvailable = va }
             if let vl = evt.voice_ai_loading { voiceAiLoading = vl }
             if let vt = evt.voice_testing { voiceTesting = vt }
             if let vrec = evt.voice_recording { voiceRecording = vrec }
             voiceError = evt.voice_error
+            voiceWarning = evt.voice_warning
+            if let il = evt.voice_in_level { voiceInLevel = il.isFinite ? max(0, min(1, il)) : 0 }
+            if let ol = evt.voice_out_level { voiceOutLevel = ol.isFinite ? max(0, min(1, ol)) : 0 }
             if let clips = evt.voice_custom_clips { voiceCustomClips = clips }
             if let ins = evt.voice_inputs { voiceInputs = ins }
             if let outs = evt.voice_outputs { voiceOutputs = outs }

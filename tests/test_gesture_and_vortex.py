@@ -437,6 +437,19 @@ def test_wave_tracker_triggers_on_real_wave_and_rejects_noise():
         x = 0.18 if (i % 2 == 0) else 0.82
         assert trig_tp.update([open_palm(x)], now=1.0 + i * 0.08).triggered is False
 
+    # 6b. Casual talking hand gestures (small horizontal fidgets, diagonal/vertical talking motion, low desk hand) MUST NOT trigger
+    trig_talk_small = NamasteTrigger(gesture_mode="wave")
+    for idx, x in enumerate([0.50, 0.54, 0.55, 0.51, 0.46, 0.45, 0.50, 0.55]):
+        assert trig_talk_small.update([open_palm(x)], now=1.0 + idx * 0.10).triggered is False
+    trig_talk_diag = NamasteTrigger(gesture_mode="wave")
+    for idx, (x, y) in enumerate([(0.50, 0.76), (0.62, 0.54), (0.40, 0.78), (0.62, 0.52)]):
+        h = _make_detailed_hand(x, y, extended=("index", "middle", "ring", "pinky"))
+        assert trig_talk_diag.update([h], now=1.0 + idx * 0.12).triggered is False
+    trig_low = NamasteTrigger(gesture_mode="wave")
+    for idx, x in enumerate(wave_xs):
+        low_hand = _make_detailed_hand(x, 1.08, extended=("index", "middle", "ring", "pinky"))
+        assert trig_low.update([low_hand], now=1.0 + idx * 0.08).triggered is False
+
     # 7. Mode hot-swap cleanly resets progress & accepts all VALID_GESTURE_MODES
     trig_swap = NamasteTrigger(gesture_mode="peace", hold_seconds=0.40)
     peace_hand = _make_detailed_hand(0.50, 0.78)

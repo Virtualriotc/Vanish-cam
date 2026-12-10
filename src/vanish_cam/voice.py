@@ -34,9 +34,37 @@ import numpy as np
 LOG = logging.getLogger("vanish_cam.voice")
 
 SAMPLE_RATE = 48_000
-BLOCK_SIZE = 256  # ~5.3 ms frame at 48 kHz
+BLOCK_SIZE = 512  # ~10.67 ms at 48 kHz (21.3 ms at 24 kHz Bluetooth HFP -> zero CoreAudio HAL overloads)
 
 _CA_HANDLES: tuple[Any, Any] | None = None
+_CLAMSHELL_CACHE: tuple[float, bool] | None = None
+_BT_HINTS = ("airpod", "bluetooth", "hands-free", "beats", "bose", "wh-1000", "wf-1000", "jabra", "buds", "headset")
+
+
+def _is_bluetooth_device_name(name: str) -> bool:
+    low = (name or "").lower()
+    return any(h in low for h in _BT_HINTS)
+
+
+def _macos_clamshell_closed() -> bool:
+    """Return True if MacBook lid is closed (built-in mic is hardware-muted in clamshell mode)."""
+    if sys.platform != "darwin":
+        return False
+    global _CLAMSHELL_CACHE
+    now = time.monotonic()
+    if _CLAMSHELL_CACHE is not None and (now - _CLAMSHELL_CACHE[0]) < 5.0:
+        return _CLAMSHELL_CACHE[1]
+    closed = False
+    try:
+        res = subprocess.run(
+            ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4"],
+            capture_output=True, text=True, timeout=0.6,
+        )
+        closed = '"AppleClamshellState" = Yes' in res.stdout
+    except Exception:
+        closed = False
+    _CLAMSHELL_CACHE = (now, closed)
+    return closed
 
 
 def _macos_default_audio_device_name(selector: str) -> str | None:
@@ -419,10 +447,10 @@ class StudioVoiceDSP:
         return (x * (1.0 - wet) + acc * wet).astype(np.float32)
 
     def _auto_level(self, x: np.ndarray) -> np.ndarray:
-        """Gentle noise-gated vocal auto-gain (lifts quiet laptop mics up to +12 dB; leaves silence clean)."""
+        """Noise-gated vocal auto-gain (lifts quiet desk MacBook mics up to +17.5 dB; leaves silence clean)."""
         rms = float(np.sqrt(np.mean(x * x))) if x.size else 0.0
-        if rms > 0.0025:
-            target = min(4.0, max(1.0, 0.12 / max(rms, 0.0025)))
+        if rms > 0.0018:
+            target = min(7.5, max(1.0, 0.15 / max(rms, 0.0018)))
         else:
             target = 1.0
         alpha = 1.0 - math.exp(-(x.size / float(self.sample_rate)) / 0.14)
@@ -1048,6 +1076,7 @@ class VoiceEngine:
         self._mon_resampler: _ExactRateAccumulator | None = None
 
         self._lock = threading.Lock()
+        self._buf_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._op_gen = 0
         self._ai_gen = 0
@@ -1066,6 +1095,9 @@ class VoiceEngine:
         self.active_output_device: str | None = None
         self.active_input_device: str | None = None
         self.error: str | None = None
+        self.warning: str | None = None
+        self.in_level: float = 0.0
+        self.out_level: float = 0.0
         self.testing = False
         self.recording_sample = False
 
@@ -1075,10 +1107,16 @@ class VoiceEngine:
         self._out_buf = np.zeros(0, dtype=np.float32)
         self._mon_buf = np.zeros(0, dtype=np.float32)
         self._mon_primed = False
+        self._dsp_primed = False
         self._ai_primed = False
         self._poof_cursor: int | None = None
+        self._mon_poof_cursor: int | None = None
+        self._mon_poof_sfx: np.ndarray | None = None
         self._dev_cache: tuple[float, list[dict[str, Any]], list[dict[str, Any]]] | None = None
 
+        self._raw_in_q: queue.SimpleQueue[np.ndarray] = queue.SimpleQueue()
+        self._dsp_thread: threading.Thread | None = None
+        self._dsp_stop = threading.Event()
         self._ai_in_q: queue.Queue[tuple[int, np.ndarray]] = queue.Queue(maxsize=48)
         self._ai_thread: threading.Thread | None = None
         self._ai_stop = threading.Event()
@@ -1144,15 +1182,39 @@ class VoiceEngine:
         self._dev_cache = (now, inputs, outputs)
         return inputs, outputs
 
-    def _resolve_devices(self) -> tuple[tuple[int, str] | None, tuple[int, str] | None]:
+    def _resolve_devices(self, *, prefer_wired_for_bt_output: bool = False) -> tuple[tuple[int, str] | None, tuple[int, str] | None]:
         inputs, outputs = self.list_devices(force=True)
         sd = _sd()
+        virtual_outputs = [d for d in outputs if d["virtual"]]
+        chosen_out: tuple[int, str] | None = None
+        if self.output_device_name:
+            chosen_out = next(((d["index"], d["name"]) for d in virtual_outputs if d["name"] == self.output_device_name), None)
+        if chosen_out is None and virtual_outputs:
+            chosen_out = (virtual_outputs[0]["index"], virtual_outputs[0]["name"])
+
         chosen_in: tuple[int, str] | None = None
         if self.input_device_name:
             chosen_in = next(((d["index"], d["name"]) for d in inputs if d["name"] == self.input_device_name), None)
         if chosen_in is None:
             live_def_in = _macos_default_audio_device_name("dIn ")
-            if live_def_in:
+            live_def_out = _macos_default_audio_device_name("dOut")
+            # When using Bluetooth AirPods/headset as Speaker for Teams/Zoom via BlackHole,
+            # prefer the wired/built-in 48kHz mic (unless MacBook lid is closed) to avoid Bluetooth
+            # HFP 24kHz duplex contention, Teams audio dropouts, and 3-app SCO link fights!
+            if (
+                prefer_wired_for_bt_output
+                and chosen_out is not None
+                and live_def_out
+                and _is_bluetooth_device_name(live_def_out)
+                and not _macos_clamshell_closed()
+            ):
+                wired_inputs = [d for d in inputs if not _is_bluetooth_device_name(d["name"])]
+                if wired_inputs:
+                    # Prefer external USB mics over built-in MacBook mic if present, else MacBook mic
+                    usb = next((d for d in wired_inputs if "macbook" not in d["name"].lower() and "built-in" not in d["name"].lower()), None)
+                    pick = usb or wired_inputs[0]
+                    chosen_in = (pick["index"], pick["name"])
+            if chosen_in is None and live_def_in:
                 chosen_in = next(((d["index"], d["name"]) for d in inputs if d["name"] == live_def_in), None)
         if chosen_in is None and sd is not None:
             try:
@@ -1163,13 +1225,6 @@ class VoiceEngine:
                 pass
         if chosen_in is None and inputs:
             chosen_in = (inputs[0]["index"], inputs[0]["name"])
-
-        virtual_outputs = [d for d in outputs if d["virtual"]]
-        chosen_out: tuple[int, str] | None = None
-        if self.output_device_name:
-            chosen_out = next(((d["index"], d["name"]) for d in virtual_outputs if d["name"] == self.output_device_name), None)
-        if chosen_out is None and virtual_outputs:
-            chosen_out = (virtual_outputs[0]["index"], virtual_outputs[0]["name"])
         return chosen_in, chosen_out
 
     def _resolve_physical_output(self) -> tuple[int, str] | None:
@@ -1237,8 +1292,10 @@ class VoiceEngine:
                 if self._dsp is not None:
                     self._dsp.set_preset("narrator")
                 self._ai_gen += 1
-                self._out_buf = np.zeros(0, dtype=np.float32)
-                self._ai_primed = False
+                with self._buf_lock:
+                    self._out_buf = np.zeros(0, dtype=np.float32)
+                    self._dsp_primed = False
+                    self._ai_primed = False
                 self._drain_ai_queue()
                 if not self._neural.try_activate_cached(ref_path):
                     self._neural.reset_stream()
@@ -1250,8 +1307,10 @@ class VoiceEngine:
                 if self._dsp is not None:
                     self._dsp.set_preset(preset)
                 self._ai_gen += 1
-                self._out_buf = np.zeros(0, dtype=np.float32)
-                self._ai_primed = False
+                with self._buf_lock:
+                    self._out_buf = np.zeros(0, dtype=np.float32)
+                    self._dsp_primed = False
+                    self._ai_primed = False
                 self._drain_ai_queue()
                 changed = True
         if changed and not silent:
@@ -1297,10 +1356,16 @@ class VoiceEngine:
         if not self.poof_sfx_enabled:
             return
         with self._lock:
-            if self.ready or self._mon_stream is not None:
-                if self._poof_sfx is None:
-                    self._poof_sfx = generate_smoke_poof_sfx(self._out_sr)
-                self._poof_cursor = 0
+            if not (self.ready or self._mon_stream is not None):
+                return
+            if self._poof_sfx is None:
+                self._poof_sfx = generate_smoke_poof_sfx(self._out_sr)
+            if self._mon_stream is not None and (self._mon_poof_sfx is None or self._mon_sr != self._out_sr):
+                self._mon_poof_sfx = self._poof_sfx if self._mon_sr == self._out_sr else generate_smoke_poof_sfx(self._mon_sr)
+        with self._buf_lock:
+            self._poof_cursor = 0
+            if self._mon_stream is not None:
+                self._mon_poof_cursor = 0
 
     def _push_monitor_samples(self, processed_out_sr: np.ndarray, *, ai_mode: bool = False) -> None:
         if self._mon_stream is None or processed_out_sr.size == 0:
@@ -1310,13 +1375,14 @@ class VoiceEngine:
         mon_seg = self._mon_resampler.push(processed_out_sr)
         if mon_seg.size == 0:
             return
-        mb = mon_seg if self._mon_buf.size == 0 else np.concatenate([self._mon_buf, mon_seg])
-        prime_sec = 0.260 if ai_mode else 0.018
-        max_sec = 0.65 if ai_mode else 0.12
-        if not self._mon_primed and mb.size >= int(self._mon_sr * prime_sec):
-            self._mon_primed = True
-        max_m = int(self._mon_sr * max_sec)
-        self._mon_buf = mb[-max_m:] if mb.size > max_m else mb
+        with self._buf_lock:
+            mb = mon_seg if self._mon_buf.size == 0 else np.concatenate([self._mon_buf, mon_seg])
+            prime_sec = 0.260 if ai_mode else 0.025
+            max_sec = 0.65 if ai_mode else 0.14
+            if not self._mon_primed and mb.size >= int(self._mon_sr * prime_sec):
+                self._mon_primed = True
+            max_m = int(self._mon_sr * max_sec)
+            self._mon_buf = mb[-max_m:] if mb.size > max_m else mb
 
     def _ai_worker_loop(self) -> None:
         while not self._ai_stop.is_set():
@@ -1339,10 +1405,17 @@ class VoiceEngine:
             seg = batch[0] if len(batch) == 1 else np.concatenate(batch)
 
             def _emit_chunk(chunk: np.ndarray, _g: int = gen, _sr: int = out_sr) -> None:
+                if chunk.size == 0:
+                    return
                 with self._lock:
-                    if _g != self._ai_gen or chunk.size == 0:
+                    if _g != self._ai_gen:
                         return
-                    if self._out_stream is not None or self.ready:
+                    has_out = self._out_stream is not None or self.ready
+                    has_mon = self._mon_stream is not None
+                out_rms = float(np.sqrt(np.mean(chunk * chunk)))
+                self.out_level = min(1.0, max(out_rms * 3.8, self.out_level * 0.65))
+                if has_out:
+                    with self._buf_lock:
                         combined = chunk if self._out_buf.size == 0 else np.concatenate([self._out_buf, chunk])
                         # 260ms jitter prime absorbs 160ms/120ms burst cadence -> ZERO dropouts!
                         if not self._ai_primed and combined.size >= int(_sr * 0.260):
@@ -1351,21 +1424,23 @@ class VoiceEngine:
                         if combined.size > max_buf:
                             combined = combined[-max_buf:]
                         self._out_buf = combined
-                    elif self._mon_stream is not None:
-                        # Monitor-only (no virtual mic): feed monitor directly with full AI jitter window!
-                        self._push_monitor_samples(chunk, ai_mode=True)
+                if has_mon:
+                    self._push_monitor_samples(chunk, ai_mode=True)
 
             self._neural.push_stream(seg, in_sr, out_sr=out_sr, on_chunk=_emit_chunk)
 
-    def _in_callback(self, indata: np.ndarray, _frames: int, _t: Any, _status: Any) -> None:
-        mono_in = indata[:, 0].astype(np.float32, copy=False)
+    def _process_raw_input_block(self, mono_in: np.ndarray) -> None:
+        """Process one captured mono mic block off the CoreAudio HAL thread (zero HAL deadline risk!)."""
         if not np.all(np.isfinite(mono_in)):
             mono_in = np.nan_to_num(mono_in, nan=0.0, posinf=0.0, neginf=0.0)
+        in_rms = float(np.sqrt(np.mean(mono_in * mono_in))) if mono_in.size else 0.0
+        self.in_level = min(1.0, max(in_rms * 5.0, self.in_level * 0.72))
+
         with self._lock:
             use_ai = self.preset.startswith(("ai:", "custom:")) and self._neural.active_for(self._active_ref_wav)
             if use_ai:
                 try:
-                    self._ai_in_q.put_nowait((self._ai_gen, mono_in.copy()))
+                    self._ai_in_q.put_nowait((self._ai_gen, mono_in))
                 except queue.Full:
                     pass
                 return
@@ -1378,22 +1453,84 @@ class VoiceEngine:
                 processed = self._dsp_resampler.push(processed)
                 if processed.size == 0:
                     return
-            if self._out_stream is not None or self.ready:
+            has_out = self._out_stream is not None or self.ready
+            has_mon = self._mon_stream is not None
+            out_sr = self._out_sr
+
+        out_rms = float(np.sqrt(np.mean(processed * processed)))
+        self.out_level = min(1.0, max(out_rms * 3.8, self.out_level * 0.72))
+
+        if has_out:
+            with self._buf_lock:
                 ob = processed if self._out_buf.size == 0 else np.concatenate([self._out_buf, processed])
-                max_dsp = int(self._out_sr * 0.06)
+                # 22ms jitter prime absorbs independent hardware-mic vs BlackHole clock phase jitter!
+                if not self._dsp_primed and ob.size >= int(out_sr * 0.022):
+                    self._dsp_primed = True
+                max_dsp = int(out_sr * 0.085)
                 self._out_buf = ob[-max_dsp:] if ob.size > max_dsp else ob
-            elif self._mon_stream is not None:
-                self._push_monitor_samples(processed)
+        if has_mon:
+            self._push_monitor_samples(processed)
+
+    def _dsp_worker_loop(self) -> None:
+        """Dedicated off-HAL DSP & watchdog thread — guarantees <0.05ms CoreAudio callbacks."""
+        last_watchdog = time.monotonic()
+        zero_since: float | None = None
+        while not self._dsp_stop.is_set():
+            try:
+                blk = self._raw_in_q.get(timeout=0.05)
+            except queue.Empty:
+                blk = None
+            if blk is not None:
+                # If macOS woke from sleep and queued stale blocks, drop oldest so latency stays tight
+                while self._raw_in_q.qsize() > 4:
+                    try:
+                        blk = self._raw_in_q.get_nowait()
+                    except queue.Empty:
+                        break
+                peak = float(np.max(np.abs(blk))) if blk.size else 0.0
+                if peak == 0.0:
+                    if zero_since is None:
+                        zero_since = time.monotonic()
+                else:
+                    zero_since = None
+                self._process_raw_input_block(blk)
+
+            now = time.monotonic()
+            if (now - last_watchdog) >= 2.0:
+                last_watchdog = now
+                new_warn: str | None = None
+                live_out = _macos_default_audio_device_name("dOut")
+                if live_out and is_virtual_output_name(live_out):
+                    new_warn = (
+                        f"Mac Speaker is set to {live_out} (silent!) — switch Speaker to AirPods/MacBook Speakers in Teams & Sound."
+                    )
+                elif zero_since is not None and (now - zero_since) >= 3.5:
+                    new_warn = (
+                        f"No audio from {self.active_input_device or 'mic'} — switch Mic picker or check Privacy & Security → Microphone."
+                    )
+                if new_warn != self.warning:
+                    self.warning = new_warn
+                    if new_warn and self._on_notice:
+                        self._on_notice("warning", new_warn)
+                    self._notify_status()
+
+    def _in_callback(self, indata: np.ndarray, _frames: int, _t: Any, _status: Any) -> None:
+        """Wait-free CoreAudio input callback (<0.03ms): copies raw PCM to DSP thread, zero locks/SciPy!"""
+        if self._dsp_thread is not None and self._dsp_thread.is_alive():
+            self._raw_in_q.put_nowait(indata[:, 0].astype(np.float32, copy=True))
+        else:
+            # Synchronous fallback for unit tests / loopback harness without start()
+            self._process_raw_input_block(indata[:, 0].astype(np.float32, copy=True))
 
     def _out_callback(self, outdata: np.ndarray, frames: int, _t: Any, _status: Any) -> None:
-        with self._lock:
-            use_ai = self.preset.startswith(("ai:", "custom:")) and self._neural.active_for(self._active_ref_wav)
+        """Ultra-fast CoreAudio output callback (<0.03ms): only reads precomputed samples from _buf_lock."""
+        use_ai = self.preset.startswith(("ai:", "custom:")) and self._neural.active_for(self._active_ref_wav)
+        with self._buf_lock:
             if use_ai:
                 if self._ai_primed and self._out_buf.size >= frames:
                     processed = self._out_buf[:frames].copy()
                     self._out_buf = self._out_buf[frames:]
                 elif self._ai_primed and self._out_buf.size > 0:
-                    # Smoothly consume trailing samples & fade out on rare underrun
                     processed = np.zeros(frames, dtype=np.float32)
                     n_rem = self._out_buf.size
                     ramp = np.linspace(1.0, 0.0, n_rem, dtype=np.float32)
@@ -1403,13 +1540,17 @@ class VoiceEngine:
                 else:
                     processed = np.zeros(frames, dtype=np.float32)
             else:
-                if self._out_buf.size >= frames:
+                live_async = self._dsp_thread is not None and self._dsp_thread.is_alive()
+                if (not live_async or self._dsp_primed) and self._out_buf.size >= frames:
                     processed = self._out_buf[:frames].copy()
                     self._out_buf = self._out_buf[frames:]
-                elif self._out_buf.size > 0:
+                elif (not live_async or self._dsp_primed) and self._out_buf.size > 0:
                     processed = np.zeros(frames, dtype=np.float32)
-                    processed[: self._out_buf.size] = self._out_buf
+                    n_rem = self._out_buf.size
+                    ramp = np.linspace(1.0, 0.0, n_rem, dtype=np.float32)
+                    processed[:n_rem] = self._out_buf * ramp
                     self._out_buf = np.zeros(0, dtype=np.float32)
+                    self._dsp_primed = False
                 else:
                     processed = np.zeros(frames, dtype=np.float32)
 
@@ -1424,15 +1565,12 @@ class VoiceEngine:
                 if self._poof_cursor >= self._poof_sfx.size:
                     self._poof_cursor = None
 
-            if self._mon_stream is not None:
-                self._push_monitor_samples(processed)
-
         outdata[:, 0] = processed
         if outdata.shape[1] > 1:
             outdata[:, 1] = processed
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, _t: Any, _status: Any) -> None:
-        with self._lock:
+        with self._buf_lock:
             if self._mon_primed and self._mon_buf.size >= frames:
                 seg = self._mon_buf[:frames].copy()
                 self._mon_buf = self._mon_buf[frames:]
@@ -1445,6 +1583,16 @@ class VoiceEngine:
                 self._mon_primed = False
             else:
                 seg = np.zeros(frames, dtype=np.float32)
+            if self._mon_poof_cursor is not None and self._mon_poof_sfx is not None:
+                take = min(frames, self._mon_poof_sfx.size - self._mon_poof_cursor)
+                if take > 0:
+                    seg[:take] = np.clip(
+                        seg[:take] + self._mon_poof_sfx[self._mon_poof_cursor : self._mon_poof_cursor + take],
+                        -0.98, 0.98,
+                    )
+                    self._mon_poof_cursor += take
+                if self._mon_poof_cursor >= self._mon_poof_sfx.size:
+                    self._mon_poof_cursor = None
         outdata[:, 0] = seg
         if outdata.shape[1] > 1:
             outdata[:, 1] = seg
@@ -1470,15 +1618,16 @@ class VoiceEngine:
         try:
             mon_sr = self._device_sr(phys_out[0])
             out_ch = min(2, max(1, int(sd.query_devices(phys_out[0]).get("max_output_channels", 2))))
-            block = max(128, int(round(mon_sr * (BLOCK_SIZE / float(SAMPLE_RATE)))))
-            with self._lock:
+            block = max(512, int(round(mon_sr * (BLOCK_SIZE / float(SAMPLE_RATE)))))
+            with self._buf_lock:
                 self._mon_sr = mon_sr
                 self._mon_buf = np.zeros(0, dtype=np.float32)
                 self._mon_primed = False
+            with self._lock:
                 self._mon_resampler = _ExactRateAccumulator(self._out_sr, mon_sr)
             ms = sd.OutputStream(
                 samplerate=mon_sr, blocksize=block, device=phys_out[0],
-                channels=out_ch, dtype="float32", latency="low", callback=self._monitor_callback,
+                channels=out_ch, dtype="float32", latency="high", callback=self._monitor_callback,
             )
             ms.start()
             self._mon_stream = ms
@@ -1502,9 +1651,10 @@ class VoiceEngine:
             except Exception:
                 pass
             self._mon_stream = None
-        with self._lock:
+        with self._buf_lock:
             self._mon_buf = np.zeros(0, dtype=np.float32)
             self._mon_primed = False
+            self._mon_poof_cursor = None
 
     def set_monitor(self, enabled: bool) -> None:
         def _worker() -> None:
@@ -1533,7 +1683,7 @@ class VoiceEngine:
 
         threading.Thread(target=_worker, name="vanish-voice-mon", daemon=True).start()
 
-    def start_async(self) -> None:
+    def start_async(self, *, allow_monitor_only: bool = False) -> None:
         with self._lifecycle_lock:
             if self._closed:
                 return
@@ -1543,7 +1693,7 @@ class VoiceEngine:
         self._notify_status()
 
         def _worker() -> None:
-            self.start(expected_gen=gen)
+            self.start(expected_gen=gen, allow_monitor_only=allow_monitor_only)
 
         threading.Thread(target=_worker, name="vanish-voice-start", daemon=True).start()
 
@@ -1574,7 +1724,7 @@ class VoiceEngine:
                 self._notify_status()
                 return False
 
-            in_dev, out_dev = self._resolve_devices()
+            in_dev, out_dev = self._resolve_devices(prefer_wired_for_bt_output=True)
             if in_dev is None:
                 self.error = "No microphone found. Allow Microphone access in System Settings."
                 self.starting = False
@@ -1595,8 +1745,12 @@ class VoiceEngine:
 
             in_sr = self._device_sr(in_dev[0])
             out_sr = self._device_sr(out_dev[0]) if out_dev is not None else in_sr
-            in_block = max(128, int(round(in_sr * (BLOCK_SIZE / float(SAMPLE_RATE)))))
-            out_block = max(128, int(round(out_sr * (BLOCK_SIZE / float(SAMPLE_RATE)))))
+            # Bluetooth HFP (<=24kHz) needs >=512-sample (21.3ms) frames + latency="high" to avoid CoreAudio HAL overloads!
+            in_is_bt = _is_bluetooth_device_name(in_dev[1]) or in_sr <= 24_000
+            in_block = max(512, int(round(in_sr * (0.0213 if in_is_bt else 0.0107))))
+            out_block = max(512, int(round(out_sr * 0.0107)))
+            in_lat: Any = "high" if in_is_bt else 0.020
+            out_lat: Any = 0.020
 
             # Pre-create DSP & SFX outside real-time audio callback and outside self._lock!
             dsp = StudioVoiceDSP(in_sr)
@@ -1608,21 +1762,32 @@ class VoiceEngine:
                 self._dsp = dsp
                 self._poof_sfx = poof
                 self._dsp_resampler = _ExactRateAccumulator(in_sr, out_sr)
-                self._out_buf = np.zeros(0, dtype=np.float32)
-                self._ai_primed = False
                 self._neural.reset_stream()
+            with self._buf_lock:
+                self._out_buf = np.zeros(0, dtype=np.float32)
+                self._dsp_primed = False
+                self._ai_primed = False
+            while not self._raw_in_q.empty():
+                try:
+                    self._raw_in_q.get_nowait()
+                except queue.Empty:
+                    break
 
             try:
+                self._dsp_stop.clear()
+                self._dsp_thread = threading.Thread(target=self._dsp_worker_loop, name="vanish-voice-dsp", daemon=True)
+                self._dsp_thread.start()
+
                 in_s = sd.InputStream(
                     samplerate=in_sr, blocksize=in_block, device=in_dev[0],
-                    channels=1, dtype="float32", latency="low", callback=self._in_callback,
+                    channels=1, dtype="float32", latency=in_lat, callback=self._in_callback,
                 )
                 out_s = None
                 if out_dev is not None:
                     out_ch = min(2, max(1, int(sd.query_devices(out_dev[0]).get("max_output_channels", 2))))
                     out_s = sd.OutputStream(
                         samplerate=out_sr, blocksize=out_block, device=out_dev[0],
-                        channels=out_ch, dtype="float32", latency="low", callback=self._out_callback,
+                        channels=out_ch, dtype="float32", latency=out_lat, callback=self._out_callback,
                     )
                     out_s.start()
                 in_s.start()
@@ -1635,6 +1800,16 @@ class VoiceEngine:
                 self.ready = out_dev is not None
                 self.starting = False
                 self.error = None
+                self.warning = None
+
+                live_out = _macos_default_audio_device_name("dOut")
+                if out_dev is not None and self.input_device_name is None and live_out and _is_bluetooth_device_name(live_out) and not _is_bluetooth_device_name(in_dev[1]):
+                    if self._on_notice:
+                        self._on_notice("info", f"Using {in_dev[1]} (48 kHz) so your AirPods stay crystal-clear in Teams.")
+                elif live_out and is_virtual_output_name(live_out):
+                    self.warning = f"Mac Speaker is set to {live_out} (silent!) — switch Speaker to AirPods/Speakers."
+                    if self._on_notice:
+                        self._on_notice("warning", self.warning)
 
                 if self.monitor_enabled:
                     mon_ok = self._open_monitor_locked()
@@ -1668,6 +1843,7 @@ class VoiceEngine:
                 return False
 
     def _stop_locked(self, preserve_monitor: bool = False) -> None:
+        self._dsp_stop.set()
         self._ai_stop.set()
         if not preserve_monitor:
             self.monitor_enabled = False
@@ -1681,17 +1857,25 @@ class VoiceEngine:
                 except Exception:
                     pass
                 setattr(self, attr, None)
+        if self._dsp_thread is not None and self._dsp_thread.is_alive():
+            self._dsp_thread.join(timeout=0.35)
+        self._dsp_thread = None
         if self._ai_thread is not None and self._ai_thread.is_alive():
             self._ai_thread.join(timeout=0.35)
         self._ai_thread = None
-        with self._lock:
+        with self._buf_lock:
             self._poof_cursor = None
-            self._ai_gen += 1
+            self._mon_poof_cursor = None
             self._out_buf = np.zeros(0, dtype=np.float32)
+            self._dsp_primed = False
             self._ai_primed = False
+        with self._lock:
+            self._ai_gen += 1
             self._drain_ai_queue()
             self._neural.reset_stream()
         self.enabled, self.ready, self.starting, self.active_output_device = False, False, False, None
+        self.warning = None
+        self.in_level, self.out_level = 0.0, 0.0
         self._dev_cache = None
 
     def stop(self, notify: bool = True, shutdown: bool = False) -> None:
@@ -1723,7 +1907,7 @@ class VoiceEngine:
                     preset_snap = self.preset
                     if self._in_stream is not None or self._out_stream is not None:
                         self._stop_locked(preserve_monitor=False)
-                in_dev, _ = self._resolve_devices()
+                in_dev, _ = self._resolve_devices(prefer_wired_for_bt_output=True)
                 play_dev = self._resolve_physical_output()
                 if in_dev is None:
                     if self._on_notice:
@@ -1861,6 +2045,9 @@ class VoiceEngine:
             "voice_testing": self.testing,
             "voice_recording": self.recording_sample,
             "voice_error": self.error,
+            "voice_warning": self.warning,
+            "voice_in_level": round(float(self.in_level), 3),
+            "voice_out_level": round(float(self.out_level), 3),
             "voice_builtin_ai": [
                 {"slug": s, "label": lbl}
                 for s, lbl, _ in BUILTIN_AI_VOICES

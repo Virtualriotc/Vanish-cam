@@ -87,11 +87,18 @@ def test_swift_python_protocol_and_config_contract() -> None:
     py_cmds = set(re.findall(r'cmd\s*==\s*"([^"]+)"', py_eng))
     assert swift_cmds - py_cmds == set(), f"Swift sends unhandled commands: {sorted(swift_cmds - py_cmds)}"
 
-    # 2. Every EngineStatus field in Swift must exist in Python status payloads
+    # 2. Every EngineStatus field in Swift must exist in Python status payloads (and voice_worker idle dict!)
     es_block = swift.split("struct EngineStatus: Decodable {")[1].split("}")[0]
     swift_fields = set(re.findall(r"let\s+(\w+):", es_block)) - {"type", "message", "level"}
-    py_keys = set(re.findall(r'"([a-z][a-z0-9_]+)":', py_eng + "\n" + py_voice))
+    py_worker = (REPO_ROOT / "src/vanish_cam/voice_worker.py").read_text(encoding="utf-8")
+    py_keys = set(re.findall(r'"([a-z][a-z0-9_]+)":', py_eng + "\n" + py_voice + "\n" + py_worker))
     assert swift_fields - py_keys == set(), f"Swift EngineStatus expects missing keys: {sorted(swift_fields - py_keys)}"
+
+    # Verify VoiceWorkerClient idle status keys match VoiceEngine.status_dict() keys 1:1
+    from vanish_cam.voice_worker import VoiceWorkerClient
+    ve_keys = set(VoiceEngine(voices_dir=REPO_ROOT / "assets/voices").status_dict().keys())
+    vc_keys = set(VoiceWorkerClient(voices_dir=REPO_ROOT / "assets/voices").status_dict().keys())
+    assert ve_keys == vc_keys, f"VoiceEngine vs VoiceWorkerClient status key drift: {ve_keys ^ vc_keys}"
 
     # 3. config.json schema parity across Swift load/save and Python load/save
     sw_load = swift.split("private func loadPersistedSettingsForIdleUI()")[1].split("private func reloadTargetThumbnail")[0]
@@ -368,3 +375,74 @@ def test_physical_output_routing_prefers_live_macos_default_and_skips_hdmi_and_b
     monkeypatch.setattr(voice_mod, "_macos_default_audio_device_name", lambda sel: "BlackHole 2ch")
     chosen = eng._resolve_physical_output()
     assert chosen is not None and chosen[1] in ("MacBook Pro Speakers", "Vatsal Airpods Pro 3")
+
+
+def test_smart_auto_mic_avoids_airpods_hfp_when_lid_open_and_respects_clamshell_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Smart Auto must choose 48kHz wired/MacBook mic when AirPods is live speaker (lid open), avoiding BT HFP."""
+    devices = [
+        {"name": "Vatsal Airpods Pro 3", "max_input_channels": 1, "max_output_channels": 0, "default_samplerate": 24000.0},
+        {"name": "Vatsal Airpods Pro 3", "max_input_channels": 0, "max_output_channels": 2, "default_samplerate": 48000.0},
+        {"name": "BlackHole 2ch", "max_input_channels": 2, "max_output_channels": 2, "default_samplerate": 48000.0},
+        {"name": "MacBook Pro Microphone", "max_input_channels": 1, "max_output_channels": 0, "default_samplerate": 48000.0},
+    ]
+
+    class _FakeSD:
+        class default:
+            device = [0, 1]
+
+        @staticmethod
+        def query_devices(idx: int | None = None) -> Any:
+            return devices if idx is None else devices[idx]
+
+    monkeypatch.setattr(voice_mod, "_sd", lambda: _FakeSD)
+    monkeypatch.setattr(voice_mod, "_macos_default_audio_device_name", lambda sel: "Vatsal Airpods Pro 3")
+
+    eng = VoiceEngine(voices_dir=tmp_path / "voices")
+    # 1. Lid OPEN + AirPods speaker -> Smart Auto picks MacBook Pro Microphone (48kHz), keeping AirPods in A2DP!
+    monkeypatch.setattr(voice_mod, "_macos_clamshell_closed", lambda: False)
+    in_dev, out_dev = eng._resolve_devices(prefer_wired_for_bt_output=True)
+    assert in_dev == (3, "MacBook Pro Microphone")
+    assert out_dev == (2, "BlackHole 2ch")
+
+    # 2. Lid CLOSED (clamshell mode) -> falls back to AirPods mic since MacBook mic is muffled/muted
+    monkeypatch.setattr(voice_mod, "_macos_clamshell_closed", lambda: True)
+    in_dev_closed, _ = eng._resolve_devices(prefer_wired_for_bt_output=True)
+    assert in_dev_closed == (0, "Vatsal Airpods Pro 3")
+
+    # 3. Explicit user override -> ALWAYS respected even with lid open
+    monkeypatch.setattr(voice_mod, "_macos_clamshell_closed", lambda: False)
+    eng.input_device_name = "Vatsal Airpods Pro 3"
+    in_dev_override, _ = eng._resolve_devices(prefer_wired_for_bt_output=True)
+    assert in_dev_override == (0, "Vatsal Airpods Pro 3")
+
+
+def test_voice_worker_client_isolated_subprocess_lifecycle(tmp_path: Path) -> None:
+    """VoiceWorkerClient spawns an isolated audio subprocess on demand, syncs preset/status, and shuts down with 0 orphans."""
+    from vanish_cam.voice_worker import VoiceWorkerClient
+
+    statuses: list[dict[str, Any]] = []
+    client = VoiceWorkerClient(
+        voices_dir=tmp_path / "voices",
+        on_status_change=lambda: statuses.append(client.status_dict()),
+    )
+    assert client._proc is None  # lazy: zero child process while idle!
+    assert client.set_preset("dark_lord") is True
+    assert client._ensure_worker() is True
+    proc = client._proc
+    assert proc is not None and proc.poll() is None
+
+    # Wait for initial status JSON from isolated subprocess
+    client._send({"cmd": "ping"}, spawn=False)
+    deadline = time.monotonic() + 5.0
+    while not client._remote_status and time.monotonic() < deadline:
+        time.sleep(0.03)
+    st = client.status_dict()
+    assert st["voice_preset"] == "dark_lord"
+    assert "voice_warning" in st and "voice_in_level" in st and "voice_out_level" in st
+
+    # Clean shutdown must terminate child cleanly with exit code 0
+    client.stop(notify=False, shutdown=True)
+    assert proc.poll() == 0
+    assert client._proc is None

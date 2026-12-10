@@ -694,21 +694,21 @@ def _open_palm_candidates(
 
         mid_mcp, _mid_pip, mid_tip = fingers[1]
         scale = _dist(wrist, mid_tip, aspect_ratio)
-        if not math.isfinite(scale) or scale < 0.065:
+        if not math.isfinite(scale) or scale < 0.095:
             continue
         mid_mcp_d = _dist(wrist, mid_mcp, aspect_ratio)
         if mid_mcp_d < 0.16 * scale:
             continue
 
-        # Upright open hand (allows +-45 deg windshield-wiper wave tilt)
-        if (wrist.y - mid_tip.y) / scale < 0.50:
+        # Upright open hand raised clearly above desk (rejects casual talking gestures)
+        if (wrist.y - mid_tip.y) / scale < 0.58:
             continue
-        if (wrist.y - mid_mcp.y) / mid_mcp_d < 0.40:
+        if (wrist.y - mid_mcp.y) / mid_mcp_d < 0.45:
             continue
 
         # Wide palm facing camera (rejects edge-on karate chop / Namaste)
         palm_w = _dist(hand[5], hand[17], aspect_ratio) / scale
-        if palm_w < 0.18:
+        if palm_w < 0.20:
             continue
 
         # All 4 fingers clearly extended (rejects closed fist and peace sign)
@@ -717,7 +717,7 @@ def _open_palm_candidates(
             mcp_d = max(_dist(wrist, mcp, aspect_ratio), 1e-5)
             pip_d = _dist(wrist, pip, aspect_ratio)
             tip_d = _dist(wrist, tip, aspect_ratio)
-            if tip_d / mcp_d < 1.40 or tip_d < pip_d * 1.10:
+            if tip_d / mcp_d < 1.42 or tip_d < pip_d * 1.12:
                 all_ext = False
                 break
         if not all_ext:
@@ -725,6 +725,8 @@ def _open_palm_candidates(
 
         cx = 0.25 * sum(f[2].x for f in fingers) * aspect_ratio
         cy = 0.25 * sum(f[2].y for f in fingers)
+        if cy > 0.78:
+            continue
         out.append((cx, cy, scale))
 
     return out
@@ -741,7 +743,7 @@ def is_open_palm_hand(
 class _WaveTracker:
     """Hysteresis peak/trough horizontal oscillation tracker for 👋 Wave Goodbye."""
 
-    def __init__(self, window_seconds: float = 1.15, grace_seconds: float = 0.38) -> None:
+    def __init__(self, window_seconds: float = 1.05, grace_seconds: float = 0.28) -> None:
         self.window_seconds = window_seconds
         self.grace_seconds = grace_seconds
         self.reset()
@@ -751,8 +753,10 @@ class _WaveTracker:
         self._last_y: float | None = None
         self._last_t: float = -1e9
         self._anchor_x: float | None = None
+        self._anchor_y: float | None = None
         self._anchor_t: float = -1e9
         self._extreme_x: float | None = None
+        self._extreme_y: float | None = None
         self._extreme_t: float = -1e9
         self._direction: int = 0  # -1 left, +1 right, 0 undecided
         self._reversals: list[float] = []
@@ -792,13 +796,15 @@ class _WaveTracker:
             chosen = max(candidates, key=lambda c: c[2])
 
         cx, cy, scale = chosen
-        min_swing = max(0.055, 0.30 * scale)
-        min_speed = 0.14  # aspect-units/sec (rejects slow body lean/drift)
+        min_swing = max(0.11, 0.52 * scale)
+        min_speed = 0.42  # aspect-units/sec (rejects slow body lean and casual talking gestures)
 
         if self._anchor_x is None:
             self._anchor_x = cx
+            self._anchor_y = cy
             self._anchor_t = now
             self._extreme_x = cx
+            self._extreme_y = cy
             self._extreme_t = now
             self._last_x = cx
             self._last_y = cy
@@ -809,27 +815,33 @@ class _WaveTracker:
 
         if self._direction == 0:
             dx = cx - self._anchor_x
+            dy = cy - (self._anchor_y if self._anchor_y is not None else cy)
             dt = max(now - self._anchor_t, 1e-3)
             if abs(dx) >= min_swing:
-                if abs(dx) / dt >= min_speed:
+                if abs(dx) / dt >= min_speed and abs(dx) >= 1.35 * abs(dy):
                     self._direction = 1 if dx > 0 else -1
                     self._extreme_x = cx
+                    self._extreme_y = cy
                     self._extreme_t = now
                 else:
-                    # Too slow (body drift) -> re-anchor
+                    # Too slow or predominantly vertical/diagonal talking motion -> re-anchor
                     self._anchor_x = cx
+                    self._anchor_y = cy
                     self._anchor_t = now
         else:
             assert self._extreme_x is not None
             if (self._direction > 0 and cx > self._extreme_x) or (self._direction < 0 and cx < self._extreme_x):
                 self._extreme_x = cx
+                self._extreme_y = cy
                 self._extreme_t = now
             else:
                 back = (self._extreme_x - cx) if self._direction > 0 else (cx - self._extreme_x)
+                dy_rev = abs(cy - (self._extreme_y if self._extreme_y is not None else cy))
                 dt_rev = max(now - self._extreme_t, 1e-3)
-                if back >= min_swing and (back / dt_rev) >= min_speed:
+                if back >= min_swing and (back / dt_rev) >= min_speed and back >= 1.35 * dy_rev:
                     self._direction = -self._direction
                     self._extreme_x = cx
+                    self._extreme_y = cy
                     self._extreme_t = now
                     self._reversals.append(now)
 
@@ -865,7 +877,7 @@ class NamasteTrigger:
         self._last_update: float = -1e9
         self._last_seen: float = -1e9
         self._cooldown_until: float = -1e9
-        self._wave = _WaveTracker(window_seconds=1.15, grace_seconds=max(grace_seconds, 0.36))
+        self._wave = _WaveTracker(window_seconds=1.05, grace_seconds=min(max(grace_seconds, 0.24), 0.30))
 
     def set_mode(self, mode: str) -> str:
         if mode in VALID_GESTURE_MODES and mode != self.gesture_mode:

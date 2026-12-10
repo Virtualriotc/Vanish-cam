@@ -96,7 +96,7 @@ from vanish_cam.background import BackgroundCompositor
 from vanish_cam.call_leave import leave_active_call_windows
 from vanish_cam.gesture import VALID_GESTURE_MODES, NamasteTrigger, Point2D
 from vanish_cam.models_manifest import EXPECTED_MODEL_SHA256, default_models_dir
-from vanish_cam.voice import VoiceEngine
+from vanish_cam.voice_worker import VoiceWorkerClient
 from vanish_cam.vortex import (
     VALID_EFFECT_STYLES,
     DustDevilEffect,
@@ -400,6 +400,7 @@ class VanishEngine:
 
         self._stop_requested = False
         self._cmd_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+        self._voice_status_dirty = threading.Event()
 
         self._clean_bg: np.ndarray | None = None
         self._blurred_clean_bg: np.ndarray | None = None
@@ -455,10 +456,10 @@ class VanishEngine:
         self._cap: cv2.VideoCapture | None = None
         self._vcam: pyvirtualcam.Camera | None = None
         self._writer: cv2.VideoWriter | None = None
-        self._voice: VoiceEngine | None = (
+        self._voice: VoiceWorkerClient | None = (
             None
             if self._offline_render
-            else VoiceEngine(
+            else VoiceWorkerClient(
                 voices_dir=APP_SUPPORT_DIR / "voices",
                 on_notice=self._emit_voice_notice,
                 on_status_change=self._request_voice_status,
@@ -1111,10 +1112,7 @@ class VanishEngine:
         emit_event({"type": "notice", "level": level, "message": message})
 
     def _request_voice_status(self) -> None:
-        try:
-            self._cmd_queue.put_nowait({"cmd": "ping"})
-        except queue.Full:
-            pass
+        self._voice_status_dirty.set()
 
     def _request_config_save(self) -> None:
         try:
@@ -1346,7 +1344,7 @@ class VanishEngine:
         elif cmd == "set_voice_poof_sfx" and self._voice is not None:
             val = cmd_obj.get("enabled")
             if isinstance(val, bool):
-                self._voice.poof_sfx_enabled = val
+                self._voice.set_poof_sfx(val)
                 self._save_config()
                 self._emit_status(now)
         elif cmd == "set_voice_monitor" and self._voice is not None:
@@ -1356,16 +1354,14 @@ class VanishEngine:
                 self._emit_status(now)
         elif cmd == "set_voice_input" and self._voice is not None:
             raw_in = cmd_obj.get("name")
-            self._voice.input_device_name = raw_in.strip()[:96] if isinstance(raw_in, str) and raw_in.strip() else None
-            if self._voice.enabled or self._voice.monitor_enabled:
-                self._voice.start_async()
+            in_name = raw_in.strip()[:96] if isinstance(raw_in, str) and raw_in.strip() else None
+            self._voice.set_input_device(in_name)
             self._save_config()
             self._emit_status(now)
         elif cmd == "set_voice_output" and self._voice is not None:
             raw_out = cmd_obj.get("name")
-            self._voice.output_device_name = raw_out.strip()[:96] if isinstance(raw_out, str) and raw_out.strip() else None
-            if self._voice.enabled:
-                self._voice.start_async()
+            out_name = raw_out.strip()[:96] if isinstance(raw_out, str) and raw_out.strip() else None
+            self._voice.set_output_device(out_name)
             self._save_config()
             self._emit_status(now)
         elif cmd == "add_custom_voice" and self._voice is not None:
@@ -1524,6 +1520,9 @@ class VanishEngine:
                 self._handle_command(cmd_obj, live_frame, now)
             except Exception as exc:
                 LOG.warning("Command handling error: %s", exc)
+        if self._voice_status_dirty.is_set():
+            self._voice_status_dirty.clear()
+            self._emit_status(now)
 
     def _open_record_writer(self) -> cv2.VideoWriter | None:
         if not self.record_out:
